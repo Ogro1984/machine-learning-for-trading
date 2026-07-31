@@ -140,12 +140,15 @@ register_frame(FAMILIES).select(
 # `config/setup.yaml` fixes it at the New York 5PM rollover and names the venue calendar that
 # implements it - the same calendar `02_labels` aggregates on.
 #
-# That aggregation is where a daily FX feature leaks if it is going to. A session is built from
-# the bars that print inside it, the last being the four hours ending at the 5PM snapshot; a bar
-# one slot later is part of the next session. It is that boundary, not the calendar date, that
-# makes every feature below knowable at the decision it is used for, so it is asserted rather than
-# described. The bar timestamp is kept as `bar_ts` and the open and close are taken by sorting on
-# it, because a group-by does not contractually preserve row order.
+# That aggregation is where a daily FX feature leaks if it is going to. A session is built from the
+# bars that print inside it and closes on the last of them; a bar one slot later is part of the next
+# session. It is that boundary, not the calendar date, that makes every feature below knowable at
+# the decision it is used for, so it is asserted rather than described. The session close is
+# therefore the last price that printed before the snapshot rather than a price stamped at it: on
+# US market holidays the feed thins out hours early and the close is whatever traded last, which is
+# the price a decision taken at the snapshot could actually have seen. The bar timestamp is kept as
+# `bar_ts` and the open and close are taken by sorting on it, because a group-by does not
+# contractually preserve row order.
 
 # %%
 bars = load_fx_pairs(frequency="4h", start_date=START_DATE).select(
