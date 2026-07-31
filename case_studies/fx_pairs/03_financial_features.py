@@ -33,8 +33,11 @@
 #
 # Chapter 8, Sections 8.2-8.4. Reads four-hour OANDA spot bars via `load_fx_pairs()` and
 # `config/setup.yaml`. Writes `features/financial.parquet` with a `.digest.json` sidecar, read by
-# [`04_model_based_features`](04_model_based_features.ipynb) and by
-# [`05_evaluation`](05_evaluation.ipynb), which tests fold by fold whether any of it predicts.
+# [`05_evaluation`](05_evaluation.ipynb), which joins it to the fold-aware features
+# [`04_model_based_features`](04_model_based_features.ipynb) builds from the same prices and tests
+# fold by fold whether any of it predicts, and by
+# [`12_model_analysis`](12_model_analysis.ipynb), which reads it back to attribute what a fitted
+# model used.
 
 # %%
 """FX Pairs: Feature Engineering."""
