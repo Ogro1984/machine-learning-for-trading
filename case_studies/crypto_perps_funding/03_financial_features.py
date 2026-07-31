@@ -94,12 +94,11 @@ START_DATE = None
 # %% [markdown]
 # ## Configuration
 #
-# Every window, the clip bounds, the fee tier, the ranked column and the holdout boundary are
-# declared in `config/setup.yaml` and bound here. A window typed into a cell is a second copy of
-# a number the warmup audit and the timing figure both have to agree with, and the two drift
-# apart the first time either is edited. Each window map reads `suffix: bars`, because the
-# emitted column names carry hours in some families and days in others, and that naming is a
-# schema every later stage reads rather than something this notebook may tidy.
+# Every window, clip bound, the fee tier, the ranked column and the holdout boundary are declared
+# in `config/setup.yaml` and bound here. A window typed into a cell is a second copy of a number
+# the warmup audit and the timing figure both have to agree with, and the two drift apart the first
+# time either is edited. Each window map reads `suffix: bars`: the emitted names carry hours in
+# some families and days in others, and that naming is a schema every later stage reads.
 
 # %%
 setup = yaml.safe_load((CASE_DIR / "config" / "setup.yaml").read_text())
@@ -151,11 +150,11 @@ register_frame(FAMILIES).select(["family", "role", "inputs", "lookback (bars)", 
 # ## B. Inputs and their observability
 #
 # Binance stamps each kline with the time its bar **opened**, so a row stamped midnight reports a
-# close, a volume and a premium index that nobody knows until eight hours later. Both series are
+# close, a volume and a premium index that nobody knows until eight hours later. The series is
 # advanced by one bar length before anything is joined, shifted or filtered, and the resulting
 # `timestamp` is the boundary at which the completed bar is available.
-# [`02_labels`](02_labels.ipynb) advances the same series the same way, so a feature row and a
-# label row carrying one timestamp describe one decision.
+# [`02_labels`](02_labels.ipynb) advances it the same way, so a feature row and a label row
+# carrying one timestamp describe one decision.
 #
 # The official settlement series needs no such shift. Its `calc_time` is the settlement instant
 # itself, and the rate is the time-weighted premium over the interval ending there plus the
@@ -594,12 +593,13 @@ plot_coverage_through_time(
     subtitle="Monthly non-null share per family before the null policy, on an axis scaled to the data",
     alt=(
         "Line chart of non-null share by feature family against date, on a y-axis running from "
-        "about 0.35 to one. Every family sits at one for most months, and the whole panel is at "
-        "one continuously from late 2023 onward. The dips are sharp, isolated and scattered "
-        "through 2021 to 2023 rather than gathered at the warmup boundary marked at the left "
-        "edge. Mean reversion falls furthest at each one, to about 0.35 in mid-2021 and to "
-        "roughly 0.7 in 2022 and 2023, because its longest window is the thirty-day percentile; "
-        "momentum, volatility and carry dip at the same months by progressively less."
+        "about 0.35 to one. Every family sits at one for most months. The dips are sharp, "
+        "isolated, and scattered from 2020 to 2023 rather than gathered at the warmup boundary "
+        "marked at the left edge; the deepest is mid-2021, where mean reversion falls to about "
+        "0.35 and volatility to about 0.6, and there is a shallower one at the end of 2025. Mean "
+        "reversion falls furthest at every dip because its longest window is the thirty-day "
+        "percentile, and momentum, volatility, carry, cross-section and regime follow it down by "
+        "progressively less in the same months."
     ),
 )
 
