@@ -277,6 +277,49 @@ def carry_features(df: pl.DataFrame) -> pl.DataFrame:
     return df
 
 
+def half_life_as_shipped(df: pl.DataFrame, bars: int) -> pl.Series:
+    """The estimator as it shipped, kept as the oracle the corrected one is checked against."""
+    floor, ceiling = CLIP["half_life"]
+    lagged = pl.col("funding_rate").shift(1).over("symbol")
+    frame = df.with_columns(
+        (
+            (pl.col("funding_rate") * lagged).rolling_mean(bars).over("symbol")
+            - pl.col("funding_rate").rolling_mean(bars).over("symbol")
+            * lagged.rolling_mean(bars).over("symbol")
+        ).alias("_cov"),
+        lagged.rolling_var(bars, ddof=0).over("symbol").alias("_var"),
+    )
+    rho = (pl.col("_cov") / pl.col("_var").clip(lower_bound=EPS)).clip(-CLIP["ar1"], CLIP["ar1"])
+    return frame.select(
+        pl.when(rho.abs() > 1 / bars)
+        .then(-np.log(2) / rho.abs().log().clip(lower_bound=-10))
+        .otherwise(pl.lit(float(bars)))
+        .clip(floor, ceiling)
+        .alias("h")
+    )["h"]
+
+
+# %% [markdown]
+# Neither correction is pinned by the warmup audit or by the seal - both would pass with the
+# denominator clipped at `EPS` again, or with a near-zero coefficient routed back to the window
+# length. So the shipped estimator is kept above as an oracle and the two failure modes are
+# asserted against it directly, on the production panel rather than on a fixture that would only
+# agree with whatever it was written beside.
+
+# %%
+_check = carry_features(
+    panel.sort(["symbol", "timestamp"]).with_columns(
+        (pl.col(RANKED) - pl.col(RANKED).shift(1).over("symbol")).alias("_premium_change")
+    )
+)
+_bars = W["funding_half_life"]["14d"]
+_now, _was = _check["funding_half_life_14d"], half_life_as_shipped(panel, _bars)
+assert (_now == float(_bars)).sum() == 0, "a coefficient near zero is reporting the window length"
+assert (_was == float(_bars)).mean() > 0.01, "the oracle no longer exhibits the defect it pins"
+print(f"at the window length: {(_was == float(_bars)).mean():.2%} as shipped, 0 now")
+print(f"median half-life: {_was.median():.3f} as shipped, {_now.median():.3f} now")
+
+
 # %% [markdown]
 # ### C.2 Mean reversion: where the premium sits in its own recent range
 #
