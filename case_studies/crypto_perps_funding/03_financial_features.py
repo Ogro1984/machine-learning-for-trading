@@ -457,9 +457,22 @@ def regime_features(df: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+# %% [markdown]
+# ### C.7 The order the three steps run in
+#
+# Everything above is computed from one perpetual's own history. The four within-settlement
+# statistics are not, and that puts the null policy **between** them rather than after both. A
+# percentile, a median and a dispersion are properties of the cross-section they are taken over, so
+# a perpetual the matrix will not carry must not be in that cross-section: including it moves the
+# number written for every perpetual that is. Running the gate last is the shape `etfs` documents,
+# and it is what this notebook did until the ordering was measured - at the settlement of
+# 2020-01-31 the emitted cross-section holds two perpetuals, and `premium_rank` was a position
+# among five.
+
+
 # %%
-def build_features(df: pl.DataFrame) -> pl.DataFrame:
-    """The whole construction, as one function Section D can re-run on a shorter panel."""
+def per_symbol_features(df: pl.DataFrame) -> pl.DataFrame:
+    """Everything computed from one perpetual's own history, before any gate."""
     return (
         df.sort(["symbol", "timestamp"])
         .with_columns(
@@ -470,19 +483,31 @@ def build_features(df: pl.DataFrame) -> pl.DataFrame:
         .pipe(mean_reversion_features)
         .pipe(momentum_features)
         .pipe(volatility_features)
-        .pipe(cross_sectional_features)
         .pipe(regime_features)
-        .with_columns(cross_sectional_percentile(RANKED, "timestamp").alias("premium_rank"))
     )
 
 
-built = build_features(panel)
+def build_features(df: pl.DataFrame) -> pl.DataFrame:
+    """The whole construction, as one function Section D can re-run on a shorter panel."""
+    trailing = per_symbol_features(df)
+    eligible = trailing.drop_nulls(subset=[c for c in SYMBOL_COLS if c in trailing.columns])
+    return eligible.pipe(cross_sectional_features).with_columns(
+        cross_sectional_percentile(RANKED, "timestamp").alias("premium_rank")
+    )
+
+
 # The two carry columns are joined in Section B and shipped as features, so they are added back
 # to the input frame's own columns before the difference; taking the difference alone drops them.
 CARRIED = {"funding_rate", f"cum_positive_funding_{cashflow_label}"}
 EXCLUDED = (set(panel.columns) | {"_premium_change", "_log_return"}) - CARRIED
-feature_cols = sorted(assign_families([c for c in built.columns if c not in EXCLUDED], FAMILIES))
-print(f"{len(built):,} bars carrying {len(feature_cols)} features")
+XS_COLS = ["premium_vs_median", "premium_xs_zscore", "xs_funding_dispersion", "premium_rank"]
+
+trailing = per_symbol_features(panel)
+SYMBOL_COLS = sorted(c for c in trailing.columns if c not in EXCLUDED)
+built = build_features(panel)
+feature_cols = sorted(assign_families(SYMBOL_COLS + XS_COLS, FAMILIES))
+print(f"{len(trailing):,} bars carrying {len(SYMBOL_COLS)} per-symbol features")
+print(f"{len(built):,} pass the gate and carry the {len(XS_COLS)} within-settlement features")
 
 # %% [markdown]
 # ## D. The timing contract
@@ -506,10 +531,12 @@ print(f"{len(built):,} bars carrying {len(feature_cols)} features")
 # do not exist, and that is what it raises on. It caught one here - the half-life fell through to
 # its own fallback while its covariance was still null, so it reported a reversion speed on every
 # bar from the first, and C.1 now returns null until the window has filled.
+#
+# It runs on the panel before the gate, because the gate drops the warmup stretch it measures.
 
 # %%
 warmup_audit(
-    built,
+    trailing,
     {
         "premium_change_720h": W["premium_momentum"]["720h"],
         "premium_quantile_pos_30d": W["premium_quantile"]["30d"],
@@ -554,10 +581,11 @@ seal.filter(pl.col("column").is_in(["premium_rank", "premium_xs_zscore", "fundin
 # So are the two intermediates the construction passes between subsections. `premium_level` is the
 # deliberate exception, the premium index under a name that says it is shipped as a signal.
 #
-# One null policy is applied once, stated over the feature columns rather than left to a bare drop
-# over the whole frame: a row reaches the matrix only when every feature in it is observed. The
-# successor stages include sequence models that cannot take a gap, so a matrix dense by
-# construction is worth more here than the rows a looser rule would recover.
+# One null policy is applied once, and C.7 is where: a row reaches the matrix only when every
+# per-symbol feature on it is observed, and the within-settlement statistics are then taken over
+# exactly the rows that survived. The successor stages include sequence models that cannot take a
+# gap, so a matrix dense by construction is worth more here than the rows a looser rule recovers -
+# and the assertion below is what makes "dense" a fact rather than an intention.
 #
 # What that costs is worth reading rather than absorbing, because almost none of it is warmup. The
 # perpetual close and its volume are complete, but the premium index has scattered gaps, and one
@@ -565,41 +593,43 @@ seal.filter(pl.col("column").is_in(["premium_rank", "premium_xs_zscore", "fundin
 # ninety settlements per gap where a thirty-day difference loses one.
 
 # %%
-assembled = built.select(["timestamp", "symbol", *feature_cols])
-features = assembled.drop_nulls(subset=feature_cols).sort(["timestamp", "symbol"])
+features = built.select(["timestamp", "symbol", *feature_cols]).sort(["timestamp", "symbol"])
 assert features.select(["timestamp", "symbol"]).is_duplicated().sum() == 0, "duplicate panel key"
+incomplete = {c: features[c].null_count() for c in feature_cols if features[c].null_count()}
+assert not incomplete, f"the gate left nulls behind: {incomplete}"
 gaps = panel["premium_index_close"].is_null().sum()
-print(f"{assembled.height:,} bars assembled, {features.height:,} complete on every feature")
-print(
-    f"{gaps:,} premium-index gaps in the input, {assembled.height - features.height:,} rows discarded"
-)
+print(f"{trailing.height:,} bars assembled, {features.height:,} complete on every feature")
+print(f"{gaps:,} premium-index gaps in the input, {trailing.height - features.height:,} discarded")
 assignment = assign_families(feature_cols, FAMILIES)
 register_frame(FAMILIES, feature_cols).select(["family", "columns", "role", "representation"])
 
 # %% [markdown]
 # ### F1. Coverage through time
 #
-# Coverage is drawn on the assembled panel rather than on the emitted matrix. Drawing it on the
-# emitted matrix is a check that the policy ran - six lines at exactly one, by construction, and
-# nothing else to see. Drawn on what the policy acts on, it shows which family loses which months,
-# and how much of the discarded seven percent is warmup at the left edge against premium-index gaps
-# spread through the sample.
+# Coverage is drawn on the panel the gate acts on rather than on the emitted matrix. On the emitted
+# matrix it is a check that the policy ran - flat lines at exactly one, by construction, and nothing
+# else to see. Drawn on what the gate reads, it shows which family loses which months, and how much
+# of the discarded seven percent is warmup at the left edge against premium-index gaps spread
+# through the sample. The cross-sectional family is absent because it does not exist yet at this
+# point: C.7 computes it after the gate, over the rows that survived.
 
 # %%
 plot_coverage_through_time(
-    family_coverage(assembled, assignment, every="1mo"),
+    family_coverage(
+        trailing, {c: f for c, f in assignment.items() if c in SYMBOL_COLS}, every="1mo"
+    ),
     warmup_boundary=features["timestamp"].min(),
     title="Gaps in the premium index cost far more coverage than the warmup does",
     subtitle="Monthly non-null share per family before the null policy, on an axis scaled to the data",
     alt=(
-        "Line chart of non-null share by feature family against date, on a y-axis running from "
-        "about 0.35 to one. Every family sits at one for most months. The dips are sharp, "
-        "isolated, and scattered from 2020 to 2023 rather than gathered at the warmup boundary "
-        "marked at the left edge; the deepest is mid-2021, where mean reversion falls to about "
-        "0.35 and volatility to about 0.6, and there is a shallower one at the end of 2025. Mean "
-        "reversion falls furthest at every dip because its longest window is the thirty-day "
-        "percentile, and momentum, volatility, carry, cross-section and regime follow it down by "
-        "progressively less in the same months."
+        "Line chart of non-null share against date for the five per-symbol families - carry, mean "
+        "reversion, momentum, volatility and regime - on a y-axis running from about 0.35 to one. "
+        "Every family sits at one for most months. The dips are sharp, isolated, and scattered "
+        "from 2020 to 2023 rather than gathered at the warmup boundary marked at the left edge; "
+        "the deepest is mid-2021, where mean reversion falls to about 0.35 and volatility to "
+        "about 0.6, and there is a shallower one at the end of 2025. Mean reversion falls "
+        "furthest at every dip because its longest window is the thirty-day percentile, and the "
+        "other four follow it down by progressively less in the same months."
     ),
 )
 
@@ -623,7 +653,7 @@ plot_timing_contract(
 
 # %% [markdown] tags=["results"]
 # The matrix carries **39 features** on **100,812 rows** across **19 perpetuals**, from
-# **2020-01-31** to **2025-12-31**, under content digest **ec13e29ff310e1b3**. Assembly discarded
+# **2020-01-31** to **2025-12-31**, under content digest **5fee6c51cd66a9fb**. Assembly discarded
 # **7,486** of the **108,298** settlement bars the panel starts with, and the **537** missing
 # premium-index observations in the input account for most of that rather than the warmup does.
 
@@ -685,7 +715,7 @@ plot_cross_sectional_dispersion(
     features,
     "funding_rate",
     every="1mo",
-    title="The spread between the most and least crowded perpetual collapses in quiet markets",
+    title="The gap between the most and least crowded perpetual shuts in quiet markets",
     subtitle="Monthly mean of the per-settlement 10th-90th percentile band of the funding rate",
     alt=(
         "Shaded band of the 10th to 90th percentile of the realized funding rate per settlement, "
