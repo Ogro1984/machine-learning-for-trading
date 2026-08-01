@@ -295,7 +295,9 @@ def half_life(bars: int, *, clip_variance: bool, zero_to_window: bool) -> pl.Exp
         # A near-zero coefficient routed to the window length, with the inner log clip that
         # kind of branch travels with.
         return (
-            pl.when(rho.abs() > 1 / bars)
+            pl.when(rho.is_null())
+            .then(None)
+            .when(rho.abs() > 1 / bars)
             .then(-np.log(2) / rho.abs().log().clip(lower_bound=-10))
             .otherwise(pl.lit(float(bars)))
             .clip(floor, ceiling)
@@ -332,12 +334,16 @@ _v = funding_moments(_sorted, _bars).select(
 )
 _thin = _v.filter(pl.col("thin"))
 _differs = (_thin["now"] - _thin["eps_clipped"]).abs() > 1e-9
+# A warmup row has no coefficient to revert, so it cannot show the defect. Counting the warmup as
+# window-length hits is what let the last assertion below pass without a single reverted coefficient.
+_estimated = _v.filter(pl.col("both_defects").is_not_null())
+_at_window = (_estimated["both_defects"] == float(_bars)).mean()
 assert (_v["now"] == float(_bars)).sum() == 0, "a reverted coefficient reports the window length"
 assert _differs.mean() > 0.5, "the variance is being clipped: thin rows agree with the EPS oracle"
-assert (_v["both_defects"] == float(_bars)).mean() > 0.01, "the oracle no longer shows it"
+assert _at_window > 0.01, "the oracle no longer shows it"
 print(f"variance below the shared guard on {_v['thin'].mean():.2%} of rows")
 print(f"  of those, {_differs.mean():.2%} would move if the denominator were clipped there")
-print(f"at the window length: {(_v['both_defects'] == float(_bars)).mean():.2%} with both, 0 now")
+print(f"at the window length, of rows with a coefficient: {_at_window:.2%} with both, 0 now")
 
 
 # %% [markdown]
