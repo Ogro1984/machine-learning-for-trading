@@ -76,7 +76,7 @@ from case_studies.utils.feature_engineering import (
     warmup_audit,
 )
 from data import load_crypto_perps
-from utils.paths import display_path, get_case_study_dir
+from utils.paths import get_case_study_dir
 
 warnings.filterwarnings("ignore")
 
@@ -272,37 +272,51 @@ def funding_moments(df: pl.DataFrame, bars: int) -> pl.DataFrame:
 
 
 def half_life(bars: int, *, clip_variance: bool, zero_to_window: bool) -> pl.Expr:
-    """Half-life implied by the trailing AR(1) coefficient, with both defects switchable.
+    """Half-life implied by the trailing AR(1) coefficient, with two defects switchable.
 
-    The two flags are the two ways this estimator shipped wrong, kept switchable so the cell
-    below can assert against each rather than against a fixture written beside the fix.
+    Neither flag reproduces a particular past revision; each reproduces a way this estimator
+    can be wrong, so the cell below can assert against each rather than against a fixture
+    written beside the fix.
     """
     floor, ceiling = CLIP["half_life"]
-    denominator = pl.col("_var").clip(lower_bound=EPS) if clip_variance else pl.col("_var")
-    rho = (
-        pl.when(pl.col("_var") > 0)
-        .then(pl.col("_cov") / denominator)
-        .clip(-CLIP["ar1"], CLIP["ar1"])
-    )
-    reverted = pl.lit(float(bars)) if zero_to_window else pl.lit(floor)
-    near_zero = rho.abs() <= 1 / bars if zero_to_window else rho == 0
+    if clip_variance:
+        # A denominator floored rather than guarded: the clip stands in for a positivity test,
+        # so a non-positive variance still divides and still yields a value rather than a null.
+        rho = (pl.col("_cov") / pl.col("_var").clip(lower_bound=EPS)).clip(
+            -CLIP["ar1"], CLIP["ar1"]
+        )
+    else:
+        rho = (
+            pl.when(pl.col("_var") > 0)
+            .then(pl.col("_cov") / pl.col("_var"))
+            .clip(-CLIP["ar1"], CLIP["ar1"])
+        )
+    if zero_to_window:
+        # A near-zero coefficient routed to the window length, with the inner log clip that
+        # kind of branch travels with.
+        return (
+            pl.when(rho.abs() > 1 / bars)
+            .then(-np.log(2) / rho.abs().log().clip(lower_bound=-10))
+            .otherwise(pl.lit(float(bars)))
+            .clip(floor, ceiling)
+        )
     return (
         pl.when(rho.is_null())
         .then(None)
-        .when(near_zero)
-        .then(reverted)
+        .when(rho == 0)
+        .then(pl.lit(floor))
         .otherwise(-np.log(2) / rho.abs().log())
         .clip(floor, ceiling)
     )
 
 
 # %% [markdown]
-# Neither correction is pinned by the warmup audit or by the seal: both pass with the denominator
-# clipped at `EPS` again, or with a near-zero coefficient routed back to the window length. A test
-# file could only re-implement the expression, since it lives in this cell, and would agree with
-# whatever it was written beside. So both defects stay switchable above, and each is asserted
-# against on the production panel - separately, because an assertion that catches one of them says
-# nothing about the other.
+# Neither choice above is pinned by the warmup audit or by the seal: both pass with the denominator
+# floored again, or with a near-zero coefficient routed back to the window length. A test file could
+# only re-implement the expression, since it lives in this cell, and would agree with whatever it
+# was written beside. So both defects stay switchable, and each is asserted against separately on
+# the production panel - an assertion that catches one of them says nothing about the other, which
+# is how the first version of this check passed while the denominator was still floored.
 
 # %%
 _bars = W["funding_half_life"]["14d"]
@@ -313,17 +327,17 @@ _sorted = panel.sort(["symbol", "timestamp"])
 _v = funding_moments(_sorted, _bars).select(
     carry_features(_sorted)["funding_half_life_14d"].alias("now"),
     half_life(_bars, clip_variance=True, zero_to_window=False).alias("eps_clipped"),
-    half_life(_bars, clip_variance=True, zero_to_window=True).alias("as_shipped"),
+    half_life(_bars, clip_variance=True, zero_to_window=True).alias("both_defects"),
     ((pl.col("_var") > 0) & (pl.col("_var") < EPS)).alias("thin"),
 )
 _thin = _v.filter(pl.col("thin"))
 _differs = (_thin["now"] - _thin["eps_clipped"]).abs() > 1e-9
 assert (_v["now"] == float(_bars)).sum() == 0, "a reverted coefficient reports the window length"
 assert _differs.mean() > 0.5, "the variance is being clipped: thin rows agree with the EPS oracle"
-assert (_v["as_shipped"] == float(_bars)).mean() > 0.01, "the oracle no longer shows its defect"
+assert (_v["both_defects"] == float(_bars)).mean() > 0.01, "the oracle no longer shows it"
 print(f"variance below the shared guard on {_v['thin'].mean():.2%} of rows")
 print(f"  of those, {_differs.mean():.2%} would move if the denominator were clipped there")
-print(f"at the window length: {(_v['as_shipped'] == float(_bars)).mean():.2%} as shipped, 0 now")
+print(f"at the window length: {(_v['both_defects'] == float(_bars)).mean():.2%} with both, 0 now")
 
 
 # %% [markdown]
@@ -894,7 +908,10 @@ record = write_artifact(
         "load_funding_rates": value_digest(funding),
     },
 )
-print(f"Wrote {display_path(FEATURES_DIR / 'financial.parquet')}, digest {record['digest']}")
+# Named relative to the repository rather than passed through `display_path`, which resolves
+# symlinks before relativizing: an agent worktree points its artifact directories at the canonical
+# store, so the resolved path lands outside the repo and gets printed absolute into the commit.
+print(f"Wrote case_studies/crypto_perps_funding/features/financial.parquet, {record['digest']}")
 print(f"{len(set(clusters.values()))} redundancy clusters at the cut drawn in F5")
 
 # %% [markdown]
