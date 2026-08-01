@@ -250,38 +250,18 @@ def carry_features(df: pl.DataFrame) -> pl.DataFrame:
         + [pl.col("premium_index_close").alias("premium_level")]
     )
     for label, bars in W["funding_half_life"].items():
-        lagged = pl.col("funding_rate").shift(1).over("symbol")
-        df = df.with_columns(
-            (
-                (pl.col("funding_rate") * lagged).rolling_mean(bars).over("symbol")
-                - pl.col("funding_rate").rolling_mean(bars).over("symbol")
-                * lagged.rolling_mean(bars).over("symbol")
-            ).alias("_cov"),
-            lagged.rolling_var(bars, ddof=0).over("symbol").alias("_var"),
+        df = funding_moments(df, bars).with_columns(
+            half_life(bars, clip_variance=False, zero_to_window=False).alias(
+                f"funding_half_life_{label}"
+            )
         )
-        floor, ceiling = CLIP["half_life"]
-        rho = (
-            pl.when(pl.col("_var") > 0)
-            .then(pl.col("_cov") / pl.col("_var"))
-            .clip(-CLIP["ar1"], CLIP["ar1"])
-        )
-        df = df.with_columns(
-            pl.when(rho.is_null())
-            .then(None)
-            .when(rho == 0)
-            .then(pl.lit(floor))
-            .otherwise(-np.log(2) / rho.abs().log())
-            .clip(floor, ceiling)
-            .alias(f"funding_half_life_{label}")
-        ).drop("_cov", "_var")
-    return df
+    return df.drop("_cov", "_var")
 
 
-def half_life_as_shipped(df: pl.DataFrame, bars: int) -> pl.Series:
-    """The estimator as it shipped, kept as the oracle the corrected one is checked against."""
-    floor, ceiling = CLIP["half_life"]
+def funding_moments(df: pl.DataFrame, bars: int) -> pl.DataFrame:
+    """Trailing covariance of the settlement series with its own lag, and the lag's variance."""
     lagged = pl.col("funding_rate").shift(1).over("symbol")
-    frame = df.with_columns(
+    return df.with_columns(
         (
             (pl.col("funding_rate") * lagged).rolling_mean(bars).over("symbol")
             - pl.col("funding_rate").rolling_mean(bars).over("symbol")
@@ -289,35 +269,61 @@ def half_life_as_shipped(df: pl.DataFrame, bars: int) -> pl.Series:
         ).alias("_cov"),
         lagged.rolling_var(bars, ddof=0).over("symbol").alias("_var"),
     )
-    rho = (pl.col("_cov") / pl.col("_var").clip(lower_bound=EPS)).clip(-CLIP["ar1"], CLIP["ar1"])
-    return frame.select(
-        pl.when(rho.abs() > 1 / bars)
-        .then(-np.log(2) / rho.abs().log().clip(lower_bound=-10))
-        .otherwise(pl.lit(float(bars)))
+
+
+def half_life(bars: int, *, clip_variance: bool, zero_to_window: bool) -> pl.Expr:
+    """Half-life implied by the trailing AR(1) coefficient, with both defects switchable.
+
+    The two flags are the two ways this estimator shipped wrong, kept switchable so the cell
+    below can assert against each rather than against a fixture written beside the fix.
+    """
+    floor, ceiling = CLIP["half_life"]
+    denominator = pl.col("_var").clip(lower_bound=EPS) if clip_variance else pl.col("_var")
+    rho = (
+        pl.when(pl.col("_var") > 0)
+        .then(pl.col("_cov") / denominator)
+        .clip(-CLIP["ar1"], CLIP["ar1"])
+    )
+    reverted = pl.lit(float(bars)) if zero_to_window else pl.lit(floor)
+    near_zero = rho.abs() <= 1 / bars if zero_to_window else rho == 0
+    return (
+        pl.when(rho.is_null())
+        .then(None)
+        .when(near_zero)
+        .then(reverted)
+        .otherwise(-np.log(2) / rho.abs().log())
         .clip(floor, ceiling)
-        .alias("h")
-    )["h"]
+    )
 
 
 # %% [markdown]
-# Neither correction is pinned by the warmup audit or by the seal - both would pass with the
-# denominator clipped at `EPS` again, or with a near-zero coefficient routed back to the window
-# length. So the shipped estimator is kept above as an oracle and the two failure modes are
-# asserted against it directly, on the production panel rather than on a fixture that would only
-# agree with whatever it was written beside.
+# Neither correction is pinned by the warmup audit or by the seal: both pass with the denominator
+# clipped at `EPS` again, or with a near-zero coefficient routed back to the window length. A test
+# file could only re-implement the expression, since it lives in this cell, and would agree with
+# whatever it was written beside. So both defects stay switchable above, and each is asserted
+# against on the production panel - separately, because an assertion that catches one of them says
+# nothing about the other.
 
 # %%
-_check = carry_features(
-    panel.sort(["symbol", "timestamp"]).with_columns(
-        (pl.col(RANKED) - pl.col(RANKED).shift(1).over("symbol")).alias("_premium_change")
-    )
-)
 _bars = W["funding_half_life"]["14d"]
-_now, _was = _check["funding_half_life_14d"], half_life_as_shipped(panel, _bars)
-assert (_now == float(_bars)).sum() == 0, "a coefficient near zero is reporting the window length"
-assert (_was == float(_bars)).mean() > 0.01, "the oracle no longer exhibits the defect it pins"
-print(f"at the window length: {(_was == float(_bars)).mean():.2%} as shipped, 0 now")
-print(f"median half-life: {_was.median():.3f} as shipped, {_now.median():.3f} now")
+_sorted = panel.sort(["symbol", "timestamp"])
+# `now` is read out of `carry_features` rather than recomputed here. Recomputing it with the flags
+# spelled out would make this cell agree with itself and pass however `carry_features` was edited,
+# which is the failure it exists to catch.
+_v = funding_moments(_sorted, _bars).select(
+    carry_features(_sorted)["funding_half_life_14d"].alias("now"),
+    half_life(_bars, clip_variance=True, zero_to_window=False).alias("eps_clipped"),
+    half_life(_bars, clip_variance=True, zero_to_window=True).alias("as_shipped"),
+    ((pl.col("_var") > 0) & (pl.col("_var") < EPS)).alias("thin"),
+)
+_thin = _v.filter(pl.col("thin"))
+_differs = (_thin["now"] - _thin["eps_clipped"]).abs() > 1e-9
+assert (_v["now"] == float(_bars)).sum() == 0, "a reverted coefficient reports the window length"
+assert _differs.mean() > 0.5, "the variance is being clipped: thin rows agree with the EPS oracle"
+assert (_v["as_shipped"] == float(_bars)).mean() > 0.01, "the oracle no longer shows its defect"
+print(f"variance below the shared guard on {_v['thin'].mean():.2%} of rows")
+print(f"  of those, {_differs.mean():.2%} would move if the denominator were clipped there")
+print(f"at the window length: {(_v['as_shipped'] == float(_bars)).mean():.2%} as shipped, 0 now")
 
 
 # %% [markdown]
