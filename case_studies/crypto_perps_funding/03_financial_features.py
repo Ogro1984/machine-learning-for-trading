@@ -215,6 +215,19 @@ print(f"funding against the interval that follows it:     {observability['forwar
 # rolling AR(1) coefficient, built from a trailing covariance and a trailing variance so nothing
 # is estimated across the sample, clipped where the coefficient approaches one and the implied
 # half-life diverges.
+#
+# Two details of it are worth stating, because both were wrong in the shipped version and in
+# opposite directions. Its denominator is guarded on being **positive** rather than clipped at the
+# stage's shared `EPS`. `EPS` is the right guard where the two sides of a ratio are on comparable
+# scales; here the denominator is the variance of a rate whose typical magnitude is a basis point,
+# so its median over this panel is around seven parts in a billion - below `EPS` - and clipping
+# there stops being a guard and becomes the floor that sets the answer on most rows.
+#
+# And a coefficient that cannot be estimated has no single sensible default, so each case is named
+# rather than swept into one `otherwise`. Before the trailing moments exist the column is null. A
+# coefficient of exactly zero is a series that has **already** reverted, so its half-life is the
+# configured floor - routing it to the window length instead, as the shipped version did, reports
+# the least persistent rows as the slowest to decay.
 
 
 # %%
@@ -247,18 +260,17 @@ def carry_features(df: pl.DataFrame) -> pl.DataFrame:
             lagged.rolling_var(bars, ddof=0).over("symbol").alias("_var"),
         )
         floor, ceiling = CLIP["half_life"]
-        rho = (pl.col("_cov") / pl.col("_var").clip(lower_bound=EPS)).clip(
-            -CLIP["ar1"], CLIP["ar1"]
+        rho = (
+            pl.when(pl.col("_var") > 0)
+            .then(pl.col("_cov") / pl.col("_var"))
+            .clip(-CLIP["ar1"], CLIP["ar1"])
         )
-        # The null branch is explicit and comes first. An `otherwise` alone fills the whole
-        # warmup stretch with the window length, so the column would claim a reversion speed on
-        # bars where neither the trailing covariance nor the trailing variance exists yet.
         df = df.with_columns(
             pl.when(rho.is_null())
             .then(None)
-            .when(rho.abs() > 1 / bars)
-            .then(-np.log(2) / rho.abs().log())
-            .otherwise(pl.lit(float(bars)))
+            .when(rho == 0)
+            .then(pl.lit(floor))
+            .otherwise(-np.log(2) / rho.abs().log())
             .clip(floor, ceiling)
             .alias(f"funding_half_life_{label}")
         ).drop("_cov", "_var")
@@ -652,9 +664,9 @@ plot_timing_contract(
 )
 
 # %% [markdown] tags=["results"]
-# The matrix carries **39 features** on **100,812 rows** across **19 perpetuals**, from
-# **2020-01-31** to **2025-12-31**, under content digest **5fee6c51cd66a9fb**. Assembly discarded
-# **7,486** of the **108,298** settlement bars the panel starts with, and the **537** missing
+# The matrix carries **39 features** on **99,877 rows** across **19 perpetuals**, from
+# **2020-01-31** to **2025-12-31**, under content digest **873623a4af13b3fc**. Assembly discarded
+# **8,421** of the **108,298** settlement bars the panel starts with, and the **537** missing
 # premium-index observations in the input account for most of that rather than the warmup does.
 
 # %%
@@ -699,8 +711,8 @@ plot_feature_distributions(
         "z-scores are broad: the funding z-score peaks just above zero and trails off to the left "
         "to about minus four, the premium z-score is close to symmetric between minus three and "
         "three. The cross-sectional percentile is not smooth but a comb of isolated bars spread "
-        "evenly across the range. The half-life has a tall spike at the lower clip and a second, "
-        "shorter one at the window length where the fallback applies, with little between them."
+        "evenly across the range. The half-life is concentrated at the short end, with a tall bar "
+        "at the lower clip and a body that thins out over the first few settlements."
     ),
 )
 
