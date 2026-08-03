@@ -823,14 +823,18 @@ clusters = plot_redundancy_clusters(
     title="Adjacent horizons pair off; the premium and the settled rate stay apart",
     subtitle=r"Average linkage on $1 - |\rho_s|$, cut drawn at the redundancy threshold",
     alt=(
-        "Dendrogram of every feature in the matrix, with six coloured groups above the cut. The "
-        "three premium volatility windows form one, the two price volatility windows another, "
-        "the realized funding rate joins its seven-day cash flow, the regime indicator joins the "
-        "premium persistence, the cross-sectional z-score joins the cross-sectional percentile, "
-        "and the shortest oscillator joins the one-day premium change. The normalized premium "
-        "block - both z-scores, all three percentiles, both deviations from a trailing mean - "
-        "sits together just below the cut. The calendar columns, the funding dispersion and the "
-        "volatility ratios attach on their own and merge only near the root."
+        "Dendrogram of all 39 features. The cut leaves 23 clusters, nine of which hold more than "
+        "one feature. The largest is the normalized premium block, seven columns joined above the "
+        "cut: both z-scores, all three percentile positions, and both deviations from a trailing "
+        "mean. Two clusters hold three features each - the three premium volatility windows, and "
+        "a cross-sectional group of the premium rank, the premium against the cross-sectional "
+        "median, and the cross-sectional z-score. The other six are pairs: the realized funding "
+        "rate with its seven-day cash flow; each oscillator with the premium change over its own "
+        "window, once at one day and once at three; the regime indicator with premium "
+        "persistence; the one-day premium volatility with the short volatility ratio; and the two "
+        "price volatility windows. The remaining fourteen features stand alone and merge only "
+        "near the root, among them the medium volatility ratio, the funding dispersion, the "
+        "session marker and the premium level."
     ),
 )
 
