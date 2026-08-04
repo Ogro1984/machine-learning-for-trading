@@ -5,14 +5,14 @@
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
-#       jupytext_version: 1.19.1
+#       jupytext_version: 1.19.3
 #   kernelspec:
 #     display_name: Python 3
 #     language: python
 #     name: python3
 # ---
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.010061, "end_time": "2026-08-04T17:03:39.015674+00:00", "exception": false, "start_time": "2026-08-04T17:03:39.005613+00:00", "status": "completed"}
 # # Feature Evaluation — ETFs
 #
 # Consolidated evaluation of Ch8 financial features and Ch9 temporal features
@@ -30,7 +30,7 @@
 # **Prerequisites**: `03_financial_features.py` and `04_model_based_features.py` must
 # have run (produce `features/financial.parquet` and `features/model_based.parquet`).
 
-# %%
+# %% papermill={"duration": 16.078653, "end_time": "2026-08-04T17:03:55.103019+00:00", "exception": false, "start_time": "2026-08-04T17:03:39.024366+00:00", "status": "completed"}
 """Feature Evaluation - ETFs case study."""
 
 import warnings
@@ -48,25 +48,41 @@ from ml4t.diagnostic.metrics import compute_ic_hac_stats, cross_sectional_ic_ser
 from plotly.subplots import make_subplots
 from scipy.stats import spearmanr
 
+from utils.artifact_specs import resolve_label_horizon
 from utils.paths import get_case_study_dir
 
-# %% tags=["parameters"]
+# %% papermill={"duration": 0.042453, "end_time": "2026-08-04T17:03:55.148250+00:00", "exception": false, "start_time": "2026-08-04T17:03:55.105797+00:00", "status": "completed"} tags=["parameters"]
 # Production defaults
 MAX_SYMBOLS = 0
 
-# %%
+# %% papermill={"duration": 0.076576, "end_time": "2026-08-04T17:03:55.241992+00:00", "exception": false, "start_time": "2026-08-04T17:03:55.165416+00:00", "status": "completed"}
 CASE_STUDY_ID = "etfs"
 CASE_DIR = get_case_study_dir(CASE_STUDY_ID)
 EVAL_DIR = CASE_DIR / "evaluation"
 EVAL_DIR.mkdir(exist_ok=True)
 
-# ETFs config
-PRIMARY_LABEL_FILE = "fwd_ret_21d.parquet"
-HAC_MAXLAGS = 21  # 21-day forward return
-MIN_PERIODS = 10  # 99 symbols
-IC_THRESHOLD = 0.01  # Monthly horizon
+# Everything the case study declares is read from setup.yaml, not retyped here: the
+# label this stage evaluates against and the horizon its forward window spans. The
+# HAC bandwidth IS that horizon - consecutive daily ICs share all but one day of a
+# `h`-day forward return - so deriving it from the label is what keeps the two from
+# drifting apart when the label changes.
+with open(CASE_DIR / "config" / "setup.yaml") as f:
+    setup_config = yaml.safe_load(f)
+eval_config = setup_config.get("evaluation", {})
 
-# %% [markdown]
+PRIMARY_LABEL = setup_config["labels"]["primary"]
+PRIMARY_LABEL_FILE = f"{PRIMARY_LABEL}.parquet"
+HAC_MAXLAGS = int(resolve_label_horizon(CASE_STUDY_ID, PRIMARY_LABEL, setup_config).rstrip("Dd"))
+
+# Notebook-level analysis choices. These are not case-study configuration and are
+# deliberately not in setup.yaml: the minimum cross-section a Spearman IC is worth
+# computing on, and the |IC| a feature must clear to be promoted on fold consistency.
+MIN_PERIODS = 10  # of 99 symbols
+IC_THRESHOLD = 0.01  # monthly horizon
+
+print(f"Label {PRIMARY_LABEL} from setup.yaml, horizon {HAC_MAXLAGS} sessions = HAC bandwidth")
+
+# %% [markdown] papermill={"duration": 0.014027, "end_time": "2026-08-04T17:03:55.271997+00:00", "exception": false, "start_time": "2026-08-04T17:03:55.257970+00:00", "status": "completed"}
 # ## 0. Load Artifacts & Build Evaluation Panel
 #
 # We load the pre-computed feature matrices and labels, then join into a single
@@ -78,7 +94,7 @@ IC_THRESHOLD = 0.01  # Monthly horizon
 # inform feature evaluation. We purge on the 21-day label endpoint, so no
 # pre-holdout date whose forward label reaches into the holdout survives.
 
-# %%
+# %% papermill={"duration": 2.229462, "end_time": "2026-08-04T17:03:57.526329+00:00", "exception": false, "start_time": "2026-08-04T17:03:55.296867+00:00", "status": "completed"}
 # Load features (normalize date column type to pl.Date for consistent joins)
 features = pl.read_parquet(CASE_DIR / "features" / "financial.parquet").with_columns(
     pl.col("timestamp").cast(pl.Date)
@@ -86,10 +102,13 @@ features = pl.read_parquet(CASE_DIR / "features" / "financial.parquet").with_col
 temporal = pl.read_parquet(CASE_DIR / "features" / "model_based.parquet").with_columns(
     pl.col("timestamp").cast(pl.Date)
 )
-# model_based.parquet now carries one row per (timestamp, symbol, fold);
-# drop fold and de-dup so the join doesn't multiply the eval panel by fold count.
-if "fold" in temporal.columns:
-    temporal = temporal.drop("fold").unique(subset=["timestamp", "symbol"], keep="last")
+# model_based.parquet now carries one row per (timestamp, symbol, fold), tagged with
+# the fold's `cv_label`. Both are fold bookkeeping rather than features: drop them and
+# de-dup so the join does not multiply the eval panel by fold count.
+BOOKKEEPING_COLS = ["fold", "cv_label"]
+_present = [c for c in BOOKKEEPING_COLS if c in temporal.columns]
+if _present:
+    temporal = temporal.drop(_present).unique(subset=["timestamp", "symbol"], keep="last")
 
 # Load primary label
 label_df = pl.read_parquet(CASE_DIR / "labels" / PRIMARY_LABEL_FILE).with_columns(
@@ -97,22 +116,36 @@ label_df = pl.read_parquet(CASE_DIR / "labels" / PRIMARY_LABEL_FILE).with_column
 )
 label_col = [c for c in label_df.columns if c not in ("timestamp", "symbol")][0]
 
-# Load evaluation config from setup.yaml
-with open(CASE_DIR / "config" / "setup.yaml") as f:
-    setup_config = yaml.safe_load(f)
-eval_config = setup_config.get("evaluation", {})
-
 print(f"Features: {features.shape}")
 print(f"Temporal: {temporal.shape}")
 print(f"Labels: {label_df.shape}, column: {label_col}")
 
-# %%
+# %% papermill={"duration": 0.803946, "end_time": "2026-08-04T17:03:58.336644+00:00", "exception": false, "start_time": "2026-08-04T17:03:57.532698+00:00", "status": "completed"}
 # Identify feature columns by source
 JOIN_COLS = ["timestamp", "symbol"]
 DATE_COL = "timestamp"
 
-financial_cols = [c for c in features.columns if c not in JOIN_COLS]
-temporal_cols = [c for c in temporal.columns if c not in ("timestamp", "symbol")]
+
+# Only numeric columns are features. An upstream stage that adds a string tag - a fold
+# label, a regime name - would otherwise be evaluated as one, and the first thing that
+# touches it (the data-quality gate's infinity check) fails on the dtype.
+def _numeric_feature_cols(df: pl.DataFrame) -> list[str]:
+    return [
+        c
+        for c, dt in zip(df.columns, df.dtypes, strict=True)
+        if c not in JOIN_COLS and dt.is_numeric()
+    ]
+
+
+financial_cols = _numeric_feature_cols(features)
+temporal_cols = _numeric_feature_cols(temporal)
+_dropped = [
+    c
+    for c in (*features.columns, *temporal.columns)
+    if c not in (*JOIN_COLS, *financial_cols, *temporal_cols)
+]
+if _dropped:
+    print(f"Non-numeric columns excluded from evaluation: {sorted(set(_dropped))}")
 
 # Join: features + temporal (on [date, symbol]) + labels
 eval_panel = features.join(temporal, on=JOIN_COLS, how="left")
@@ -160,13 +193,13 @@ print(
 )
 print(f"Label: {label_col}")
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.01775, "end_time": "2026-08-04T17:03:58.370619+00:00", "exception": false, "start_time": "2026-08-04T17:03:58.352869+00:00", "status": "completed"}
 # ## 0.5 Data Quality Gate
 #
 # Verify upstream artifacts are free of critical defects (negative prices,
 # infinities, extreme returns) before any statistical evaluation.
 
-# %%
+# %% papermill={"duration": 0.272644, "end_time": "2026-08-04T17:03:58.661391+00:00", "exception": false, "start_time": "2026-08-04T17:03:58.388747+00:00", "status": "completed"}
 from utils.data_quality import validate_modeling_inputs
 
 validate_modeling_inputs(
@@ -180,7 +213,7 @@ validate_modeling_inputs(
     fail_on_critical=True,
 )
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.008049, "end_time": "2026-08-04T17:03:58.675436+00:00", "exception": false, "start_time": "2026-08-04T17:03:58.667387+00:00", "status": "completed"}
 # ## 1. Correctness Screens
 #
 # Before evaluating predictive power, we check data quality:
@@ -189,7 +222,7 @@ validate_modeling_inputs(
 #
 # Features that fail either gate are marked STOP in the triage.
 
-# %%
+# %% papermill={"duration": 19.549715, "end_time": "2026-08-04T17:04:18.228398+00:00", "exception": false, "start_time": "2026-08-04T17:03:58.678683+00:00", "status": "completed"}
 coverage = {}
 staleness = {}
 
@@ -222,7 +255,7 @@ if n_fail > 0:
     )
     print(fail_df)
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.013383, "end_time": "2026-08-04T17:04:18.248010+00:00", "exception": false, "start_time": "2026-08-04T17:04:18.234627+00:00", "status": "completed"}
 # ### Effective Sample Size
 #
 # With daily observations and 21-day forward return labels, consecutive labels
@@ -234,7 +267,7 @@ if n_fail > 0:
 # where $h = 21$ is the label horizon. HAC standard errors (below) account for
 # this, but raw row counts overstate statistical power.
 
-# %%
+# %% papermill={"duration": 0.02189, "end_time": "2026-08-04T17:04:18.281731+00:00", "exception": false, "start_time": "2026-08-04T17:04:18.259841+00:00", "status": "completed"}
 n_eff_dates = n_dates // HAC_MAXLAGS
 n_eff = n_eff_dates * n_symbols
 print(f"Raw panel: {n_rows:,} rows ({n_dates:,} dates × {n_symbols} symbols)")
@@ -243,7 +276,7 @@ print(
 )
 print(f"Overlap reduction factor: {n_dates / n_eff_dates:.0f}x")
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.006252, "end_time": "2026-08-04T17:04:18.294441+00:00", "exception": false, "start_time": "2026-08-04T17:04:18.288189+00:00", "status": "completed"}
 # ## 2. Univariate Association (IC + HAC)
 #
 # For each feature that passes correctness, we compute:
@@ -254,7 +287,7 @@ print(f"Overlap reduction factor: {n_dates / n_eff_dates:.0f}x")
 # Date-level features (identical across all symbols on a given date) produce zero
 # cross-sectional IC by construction. We detect and flag these separately.
 
-# %%
+# %% papermill={"duration": 0.338211, "end_time": "2026-08-04T17:04:18.639301+00:00", "exception": false, "start_time": "2026-08-04T17:04:18.301090+00:00", "status": "completed"}
 evaluable_features = [f for f in all_feature_cols if correctness[f]]
 
 # Detect date-level features (zero cross-sectional variance)
@@ -271,7 +304,7 @@ for feat in evaluable_features:
 if date_level_features:
     print(f"Date-level features (zero CS variance): {sorted(date_level_features)}")
 
-# %%
+# %% papermill={"duration": 357.130915, "end_time": "2026-08-04T17:10:15.773066+00:00", "exception": false, "start_time": "2026-08-04T17:04:18.642151+00:00", "status": "completed"}
 # Batch IC computation: one pass over dates, all features at once
 # This is much faster than calling cross_sectional_ic_series per feature
 cs_features = [f for f in evaluable_features if f not in date_level_features]
@@ -308,7 +341,7 @@ for i, dt in enumerate(dates_list):
 
 print(f"  IC progress: {n_total}/{n_total} dates (done)")
 
-# %%
+# %% papermill={"duration": 0.978543, "end_time": "2026-08-04T17:10:16.759418+00:00", "exception": false, "start_time": "2026-08-04T17:10:15.780875+00:00", "status": "completed"}
 # Convert to DataFrames and compute HAC stats
 ic_results = {}
 ic_timeseries = {}
@@ -325,24 +358,34 @@ for feat in cs_features:
 print(f"IC computed for {len(ic_results)} cross-sectional features")
 print(f"Skipped {len(date_level_features)} date-level features")
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.010659, "end_time": "2026-08-04T17:10:16.779923+00:00", "exception": false, "start_time": "2026-08-04T17:10:16.769264+00:00", "status": "completed"}
 # ### Fold-Level Stability
 #
-# We divide the evaluation period into approximate annual folds (matching the
-# CV config's 1-year test windows) and check whether IC sign is consistent
-# across folds. Features with > 60% positive-IC folds are more robust.
+# IC sign consistency is measured across **the same validation folds the models are
+# trained against**, read from `config/setup.yaml` through
+# [`cv_window.fold_boundaries`](utils/cv_window.py) rather than re-derived here.
+# Equal-sized blocks of the date index are not those folds: the walk-forward
+# validation windows are calendar-sized (`val_size: 1Y`) and do not begin until the
+# first `train_size` has elapsed, so cutting the panel into `n_splits` equal pieces
+# both starts too early and misaligns every boundary. A stability statistic computed
+# on the wrong windows does not describe the folds the model is scored on.
+#
+# Features with > 60% positive-IC folds are treated as more robust.
 
-# %%
-# Generate approximate fold boundaries
-all_dates = eval_panel[DATE_COL].unique().sort().to_list()
-n_folds = eval_config.get("n_splits", 8)
-fold_size = len(all_dates) // n_folds
+# %% papermill={"duration": 1.326845, "end_time": "2026-08-04T17:10:18.118843+00:00", "exception": false, "start_time": "2026-08-04T17:10:16.791998+00:00", "status": "completed"}
+from case_studies.utils.cv_window import fold_boundaries as cv_fold_boundaries
 
-fold_boundaries = []
-for i in range(n_folds):
-    start_idx = i * fold_size
-    end_idx = min((i + 1) * fold_size - 1, len(all_dates) - 1)
-    fold_boundaries.append((all_dates[start_idx], all_dates[end_idx]))
+_folds = cv_fold_boundaries(CASE_STUDY_ID, label_col)
+if _folds is None:
+    raise RuntimeError(
+        f"No CV fold boundaries for {CASE_STUDY_ID}/{label_col}; "
+        "setup.yaml must declare an evaluation section."
+    )
+# Fold 0 is the most recent window, so sort before reporting the span: printing the
+# first and last entries in fold order reads backwards.
+fold_boundaries = [(f["val_start"], f["val_end"]) for f in _folds]
+_span = (min(s for s, _ in fold_boundaries), max(e for _, e in fold_boundaries))
+print(f"Fold stability over {len(fold_boundaries)} CV validation windows, {_span[0]} to {_span[1]}")
 
 fold_stats = {}
 for feat in ic_results:
@@ -365,7 +408,7 @@ for feat in ic_results:
 
 print(f"Fold stability computed for {len(fold_stats)} features")
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.010641, "end_time": "2026-08-04T17:10:18.139699+00:00", "exception": false, "start_time": "2026-08-04T17:10:18.129058+00:00", "status": "completed"}
 # ## 3. Multiple Testing (BH-FDR)
 #
 # Testing 50+ features simultaneously at $\alpha = 0.05$ expects ~2.5 false
@@ -375,7 +418,7 @@ print(f"Fold stability computed for {len(fold_stats)} features")
 #
 # $$\text{Inflation} = \frac{N_{\text{naive significant}}}{N_{\text{FDR significant}}}$$
 
-# %%
+# %% papermill={"duration": 0.046972, "end_time": "2026-08-04T17:10:18.197505+00:00", "exception": false, "start_time": "2026-08-04T17:10:18.150533+00:00", "status": "completed"}
 feature_names = list(ic_results.keys())
 p_values = [ic_results[f]["p_value"] for f in feature_names]
 
@@ -409,12 +452,12 @@ print(f"FDR significant (q < 0.05):   {n_significant_fdr}")
 print(f"Inflation factor (HAC): {inflation_hac:.2f}x")
 print(f"Inflation factor (FDR): {inflation_fdr:.2f}x")
 
-# %%
+# %% papermill={"duration": 0.041538, "end_time": "2026-08-04T17:10:18.253035+00:00", "exception": false, "start_time": "2026-08-04T17:10:18.211497+00:00", "status": "completed"}
 # Top features table
 print("\nTop 15 features by absolute IC:")
 print(eval_summary.head(15))
 
-# %%
+# %% papermill={"duration": 5.240852, "end_time": "2026-08-04T17:10:23.508313+00:00", "exception": false, "start_time": "2026-08-04T17:10:18.267461+00:00", "status": "completed"}
 top_n = min(25, len(eval_summary))
 top = eval_summary.head(top_n)
 
@@ -484,14 +527,17 @@ fig.update_xaxes(title_text="Naive t", row=1, col=2)
 fig.update_yaxes(title_text="HAC t", row=1, col=2)
 fig.show()
 
-# %% [markdown]
-# **Interpretation**: Points below the diagonal in the right panel show where
-# HAC adjustment deflates naive t-statistics. With overlapping 21-day returns,
-# daily IC values are autocorrelated and naive standard errors understate
+# %% [markdown] papermill={"duration": 0.01407, "end_time": "2026-08-04T17:10:23.534740+00:00", "exception": false, "start_time": "2026-08-04T17:10:23.520670+00:00", "status": "completed"}
+# **Interpretation**: In the right panel, HAC deflation pulls each point toward the
+# horizontal axis, so it moves a positive-$t$ feature *below* the diagonal and a
+# negative-$t$ feature *above* it. Roughly half the features here have negative
+# t-statistics, so "below the diagonal" is not the rule; the rule is that every
+# point sits closer to zero than the diagonal would put it. With overlapping 21-day
+# returns, daily IC values are autocorrelated and naive standard errors understate
 # uncertainty. The green markers survive both HAC and FDR correction — these
 # features have genuine standalone predictive power.
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.011453, "end_time": "2026-08-04T17:10:23.555176+00:00", "exception": false, "start_time": "2026-08-04T17:10:23.543723+00:00", "status": "completed"}
 # ## 4. Shape Diagnostics
 #
 # Quantile monotonicity analysis: does the label spread monotonically across
@@ -499,13 +545,15 @@ fig.show()
 # suggests a robust, exploitable signal. Non-monotone shapes may indicate
 # non-linear interactions or noise.
 
-# %%
+# %% papermill={"duration": 0.174307, "end_time": "2026-08-04T17:10:23.743819+00:00", "exception": false, "start_time": "2026-08-04T17:10:23.569512+00:00", "status": "completed"}
 N_QUANTILES = 5
 top_features_for_shape = eval_summary.filter(pl.col("fdr_sig").fill_null(False))[
     "feature"
 ].to_list()[:15]
+SHAPE_SELECTION = "survive BH-FDR at 5%"
 if not top_features_for_shape:
     top_features_for_shape = eval_summary.head(10)["feature"].to_list()
+    SHAPE_SELECTION = "rank highest by |IC| (none survived BH-FDR)"
 
 monotonicity_scores = {}
 quantile_spreads = {}
@@ -530,7 +578,7 @@ for feat in top_features_for_shape:
 
 print(f"Shape analysis for {len(quantile_spreads)} features")
 
-# %%
+# %% papermill={"duration": 5.393072, "end_time": "2026-08-04T17:10:29.155087+00:00", "exception": false, "start_time": "2026-08-04T17:10:23.762015+00:00", "status": "completed"}
 if quantile_spreads:
     n_show = min(6, len(quantile_spreads))
     feats_to_show = list(quantile_spreads.keys())[:n_show]
@@ -562,17 +610,20 @@ if quantile_spreads:
         template="plotly_white",
         height=250 * n_rows_fig,
         width=900,
-        title_text="Quantile Mean Returns (Top FDR-Significant Features)",
+        title_text=(
+            f"Mean {label_col} by feature quintile, for the "
+            f"{n_show} feature{'s' if n_show != 1 else ''} that {SHAPE_SELECTION}"
+        ),
     )
     fig.show()
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.008555, "end_time": "2026-08-04T17:10:29.174886+00:00", "exception": false, "start_time": "2026-08-04T17:10:29.166331+00:00", "status": "completed"}
 # **Interpretation**: Monotone quintile spreads (Q1 → Q5 increasing or
 # decreasing) confirm a robust relationship. Non-monotone patterns (e.g.,
 # U-shaped) suggest non-linear effects that may require interaction terms or
 # tree-based models to capture.
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.008801, "end_time": "2026-08-04T17:10:29.192290+00:00", "exception": false, "start_time": "2026-08-04T17:10:29.183489+00:00", "status": "completed"}
 # ## 5. Redundancy & Feature Families
 #
 # We group features into interpretive families and compute family-level IC
@@ -580,7 +631,7 @@ if quantile_spreads:
 # that downstream modeling should address via clustering or selection.
 
 
-# %%
+# %% papermill={"duration": 0.01785, "end_time": "2026-08-04T17:10:29.218796+00:00", "exception": false, "start_time": "2026-08-04T17:10:29.200946+00:00", "status": "completed"}
 def assign_feature_family(feature_name: str) -> str:
     """Map feature name to family based on prefix."""
     FAMILY_MAP = [
@@ -616,7 +667,7 @@ for feat in temporal_cols:
     else:
         families[feat] = "temporal_other"
 
-# %%
+# %% papermill={"duration": 5.931707, "end_time": "2026-08-04T17:10:35.158959+00:00", "exception": false, "start_time": "2026-08-04T17:10:29.227252+00:00", "status": "completed"}
 # Pairwise correlation on sampled dates
 sample_step = max(1, n_dates // 200)
 sample_dates = eval_panel[DATE_COL].unique().sort().to_list()[::sample_step]
@@ -634,7 +685,7 @@ for i in range(len(cols)):
 
 print(f"Feature pairs with |corr| > 0.7: {len(high_corr_pairs)}")
 
-# %%
+# %% papermill={"duration": 0.028685, "end_time": "2026-08-04T17:10:35.200653+00:00", "exception": false, "start_time": "2026-08-04T17:10:35.171968+00:00", "status": "completed"}
 # Family-level IC summary
 family_ic = {}
 fdr_sig_set = set(eval_summary.filter(pl.col("fdr_sig").fill_null(False))["feature"].to_list())
@@ -676,7 +727,7 @@ else:
     )
 print(fam_df)
 
-# %%
+# %% papermill={"duration": 6.593199, "end_time": "2026-08-04T17:10:41.806313+00:00", "exception": false, "start_time": "2026-08-04T17:10:35.213114+00:00", "status": "completed"}
 fig = go.Figure(
     data=go.Heatmap(
         z=corr_matrix.values,
@@ -689,14 +740,14 @@ fig = go.Figure(
     )
 )
 fig.update_layout(
-    title=f"Feature Correlation Matrix ({len(high_corr_pairs)} pairs above 0.7)",
+    title=f"Feature Correlation Matrix ({len(high_corr_pairs)} pairs at |corr| above 0.7)",
     template="plotly_white",
     height=700,
     width=800,
 )
 fig.show()
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.009211, "end_time": "2026-08-04T17:10:41.835041+00:00", "exception": false, "start_time": "2026-08-04T17:10:41.825830+00:00", "status": "completed"}
 # **Interpretation**: The correlation heatmap reveals clusters of highly
 # correlated features — particularly within the momentum (multi-horizon
 # returns) and volatility (multi-horizon realized vol) families. Downstream
@@ -704,7 +755,7 @@ fig.show()
 # redundancy, or rely on tree-based models that handle correlated inputs
 # natively.
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.015858, "end_time": "2026-08-04T17:10:41.870779+00:00", "exception": false, "start_time": "2026-08-04T17:10:41.854921+00:00", "status": "completed"}
 # ## 6. Triage & Handoff
 #
 # Each feature receives a triage decision:
@@ -718,7 +769,7 @@ fig.show()
 # Date-level features are triaged as REVISE with a note, since their value
 # lies in regime-conditional interactions rather than standalone cross-sectional IC.
 
-# %%
+# %% papermill={"duration": 0.053962, "end_time": "2026-08-04T17:10:41.934400+00:00", "exception": false, "start_time": "2026-08-04T17:10:41.880438+00:00", "status": "completed"}
 triage = {}
 for feat in all_feature_cols:
     if not correctness[feat]:
@@ -744,7 +795,7 @@ for feat in all_feature_cols:
     else:
         triage[feat] = ("REVISE", "not_significant_standalone")
 
-# %%
+# %% papermill={"duration": 0.138186, "end_time": "2026-08-04T17:10:42.124387+00:00", "exception": false, "start_time": "2026-08-04T17:10:41.986201+00:00", "status": "completed"}
 # Build triage ledger
 ledger_rows = []
 for feat in all_feature_cols:
@@ -777,7 +828,7 @@ triage_ledger.write_parquet(EVAL_DIR / "triage_ledger.parquet")
 print(f"Triage ledger saved: {EVAL_DIR / 'triage_ledger.parquet'}")
 print(triage_ledger.group_by("decision").len().sort("decision"))
 
-# %%
+# %% papermill={"duration": 0.156557, "end_time": "2026-08-04T17:10:42.314607+00:00", "exception": false, "start_time": "2026-08-04T17:10:42.158050+00:00", "status": "completed"}
 # Save IC time series (long format)
 ic_ts_frames = []
 for feat, ts in ic_timeseries.items():
@@ -788,7 +839,7 @@ if ic_ts_frames:
     ic_ts_all.write_parquet(EVAL_DIR / "ic_timeseries.parquet")
     print(f"IC time series saved: {EVAL_DIR / 'ic_timeseries.parquet'}")
 
-# %%
+# %% papermill={"duration": 0.063027, "end_time": "2026-08-04T17:10:42.424683+00:00", "exception": false, "start_time": "2026-08-04T17:10:42.361656+00:00", "status": "completed"}
 # Write results JSON
 proceed_features = sorted(f for f, (d, _) in triage.items() if d == "PROCEED")
 revise_features = [f for f, (d, _) in triage.items() if d == "REVISE"]
@@ -798,7 +849,7 @@ sorted_by_ic = sorted(ic_results.items(), key=lambda x: x[1].get("mean_ic") or 0
 best = sorted_by_ic[0] if sorted_by_ic else ("n/a", {})
 worst = sorted_by_ic[-1] if sorted_by_ic else ("n/a", {})
 
-# %%
+# %% papermill={"duration": 0.070856, "end_time": "2026-08-04T17:10:42.517566+00:00", "exception": false, "start_time": "2026-08-04T17:10:42.446710+00:00", "status": "completed"}
 print(f"\n{'=' * 60}")
 print(f"TRIAGE SUMMARY: {CASE_STUDY_ID}")
 print(f"{'=' * 60}")
@@ -811,21 +862,27 @@ for f in proceed_features:
     t = ic_results[f]["t_stat"]
     print(f"  {f:40s}  IC={ic:+.4f}  t={t:.2f}  [{families.get(f, '?')}]")
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.038596, "end_time": "2026-08-04T17:10:42.593527+00:00", "exception": false, "start_time": "2026-08-04T17:10:42.554931+00:00", "status": "completed"}
 # ### Quality Gate Verdict
 #
-# **Fit for modeling.** The triage promotes a broad set of features to PROCEED,
-# concentrated in the volatility and momentum families. Standalone predictive
-# power is modest and thin: only one feature (`dist_52w_low`, IC 0.07) survives
-# BH-FDR correction, and naive significance overstates the FDR-confirmed count
-# by roughly an order of magnitude. The strongest signals — 52-week-low distance,
-# realized-volatility, and NATR — reach |IC| in the 0.05--0.07 range, with most
-# promoted features between 0.01 and 0.05, consistent with monthly-horizon
-# cross-sectional equity signals over a 100-ETF universe. Date-level regime and
-# macro features are excluded from cross-sectional IC but carry forward as
-# conditioning variables for tree-based and interaction models in Ch11+.
+# **Fit for modeling, and narrowly.** The triage promotes 9 of 71 features, four
+# of them the realized-volatility ladder (`vol_21d`, `vol_63d`, `vol_126d`,
+# `vol_252d`) and the rest 52-week-low distance, NATR, GARCH conditional
+# volatility, and two momentum horizons. Standalone predictive power is modest and
+# thin: only `dist_52w_low` (IC 0.073) survives BH-FDR correction, and naive
+# significance overstates the FDR-confirmed count 13-fold. Every promoted feature
+# sits in |IC| 0.039--0.073, consistent with monthly-horizon cross-sectional
+# signals over this universe. Date-level regime and macro features are excluded
+# from cross-sectional IC but carry forward as conditioning variables for
+# tree-based and interaction models in Ch11+.
+#
+# The promoted set is **half what it was** when fold stability was measured on
+# equal-sized blocks of the date index rather than the CV validation windows the
+# models are actually scored on: 9 rather than 17. Sign consistency is the criterion
+# most sensitive to where the fold boundaries fall, so the windows have to be the
+# real ones for the number to mean anything.
 
-# %% [markdown]
+# %% [markdown] papermill={"duration": 0.036656, "end_time": "2026-08-04T17:10:42.792330+00:00", "exception": false, "start_time": "2026-08-04T17:10:42.755674+00:00", "status": "completed"}
 # ## Key Takeaways
 #
 # 1. **FDR correction is essential**: With 50+ features, naive p-values
