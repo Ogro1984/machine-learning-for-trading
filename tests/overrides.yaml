@@ -814,6 +814,14 @@
 18_transaction_costs/10_gross_vs_net_performance:
   timeout: 180
 18_transaction_costs/11_cost_cliff:
+  parameters:
+    # The production window is December 2021, which the reduced fixture does not
+    # reach at all: it ends 2021-11-16, because the fixture spec drops the
+    # trailing partial run so every retained session sits inside a full run of
+    # six. Zero rows reach the spread anchor and the notebook refuses to anchor
+    # the cost stacks on nothing. Measure over the fixture's span instead.
+    SPREAD_START_DATE: "2020-01-02"
+    SPREAD_END_DATE: "2021-11-16"
   timeout: 180
 18_transaction_costs/12_commission_slippage_comparison:
   timeout: 180
