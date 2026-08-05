@@ -778,6 +778,13 @@
 18_transaction_costs/02_spread_estimation:
   parameters:
     MAX_SYMBOLS: 10
+    # The production window (2021-10-01..2021-12-31) holds six sessions of the
+    # reduced NASDAQ-100 fixture, which retains runs of six sessions out of every
+    # six and ends 2021-11-16. CS_WINDOW and ROLL_WINDOW are 20 daily bars, so six
+    # sessions leave every estimate null and the notebook's guard fires. Widen to
+    # the fixture's whole span, which carries 84 sessions.
+    NQ100_START_DATE: "2020-01-02"
+    NQ100_END_DATE: "2021-11-16"
   timeout: 300
 18_transaction_costs/03_market_impact_calibration:
   parameters:
