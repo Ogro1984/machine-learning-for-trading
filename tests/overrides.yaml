@@ -790,6 +790,12 @@
   parameters:
     MAX_SYMBOLS: 10
     NQ100_SYMBOLS: 5
+    # Same window defect as 02, 07 and 11. VOL_WINDOW and ADV_WINDOW are 20 daily
+    # bars and the production window leaves six sessions of the reduced fixture,
+    # so the normalization those windows feed is null and too few symbols come
+    # back with a positive participation coefficient.
+    NQ100_START_DATE: "2020-01-02"
+    NQ100_END_DATE: "2021-11-16"
   timeout: 300
 18_transaction_costs/04_vwap_twap_execution:
   timeout: 300
