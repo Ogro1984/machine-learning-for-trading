@@ -798,6 +798,14 @@
 18_transaction_costs/06_ml4t_execution_demo:
   timeout: 300
 18_transaction_costs/07_ml4t_volume_participation:
+  parameters:
+    # Same cause as 02_spread_estimation: the production window leaves six
+    # sessions of the reduced fixture. CALIBRATION_SESSIONS is 20, so every
+    # session is consumed by calibration, execution_sessions is empty and
+    # execution_sessions[0] raises IndexError. The fixture's full span carries
+    # 84 sessions, leaving 64 for the execution walk.
+    TAQ_START_DATE: "2020-01-02"
+    TAQ_END_DATE: "2021-11-16"
   timeout: 300
 18_transaction_costs/08_ml_dynamic_execution:
   timeout: 300
