@@ -37,10 +37,11 @@
 #
 # Chapter 8, Sections 8.1-8.6. Reads session-aligned daily settlement bars for three tenors per
 # product via `load_cme_futures()`, and `config/setup.yaml`. Writes `features/financial.parquet`
-# with a `.digest.json` sidecar, read by
-# [`04_model_based_features`](04_model_based_features.ipynb), which builds regime and
-# memory-preserving features on top of it, and by [`05_evaluation`](05_evaluation.ipynb), which
-# tests fold by fold whether any of it predicts.
+# with a `.digest.json` sidecar, read by [`05_evaluation`](05_evaluation.ipynb), which tests fold
+# by fold whether any of it predicts, and by [`12_model_analysis`](12_model_analysis.ipynb).
+# [`04_model_based_features`](04_model_based_features.ipynb) writes the other half of the matrix
+# from the same settlement panel and the labels; the two feature files are joined by the stages
+# that consume them rather than by either of the ones that write them.
 
 # %%
 """CME Futures: Feature Engineering."""
@@ -489,6 +490,14 @@ print(f"{len(built):,} rows carrying {len(feature_cols)} features")
 # that length rather than describing it: a column carrying a value before its window could have
 # filled is reading sessions that do not exist, and that is the failure it raises on.
 #
+# What the audit checks is when a column may first carry a value, which for most of these columns
+# is also the extent of the history it reads. `rsi_14` is the exception: Wilder smoothing is
+# recursive, so after the fourteenth session its value depends on every session before it, not on
+# a fourteen-session window. The number below is its warmup, and the bar drawn for its family in
+# F4 is the longest declared window in that family rather than a bound on what the oscillator
+# consumes. Both are causal - a recursive average reads no future session - so this is a limit on
+# what the contract describes, not a path by which a later price reaches an earlier row.
+#
 # The two audits count on different frames, and the panel key forces it. A return is a statistic of
 # one contract, counted in that contract's own sessions. Carry is a statistic of the product's
 # curve, counted in product-dates: nine of the 30 products list a deferred contract later than
@@ -841,7 +850,7 @@ fig = px.bar(
         "flat": COLORS["neutral"],
         "contango": COLORS["negative"],
     },
-    title="The two regimes split evenly, with four products inside the band",
+    title="A single decision spreads the universe across a wide carry range",
     labels={"carry_pct": "Annualized carry", "product": "Product"},
 )
 fig.update_layout(height=400)
