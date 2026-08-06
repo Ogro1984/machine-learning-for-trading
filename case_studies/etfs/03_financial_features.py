@@ -85,10 +85,13 @@ warnings.filterwarnings("ignore")
 CASE_DIR = get_case_study_dir("etfs")
 FEATURES_DIR = CASE_DIR / "features"
 
+# %% [markdown]
+# The start of the sample is a parameter so the matrix can be rebuilt over a shorter window
+# without editing the notebook; left unset it reads the whole history. There is no cap on how
+# many ETFs are read, because the cross-sectional families below need a cross-section to rank
+# within.
+
 # %% tags=["parameters"]
-# Production runs START_DATE as None; CI overrides it to shorten the window. The CI fixture is
-# already reduced in breadth, so there is no symbol cap here - the cross-sectional families
-# below need a cross-section to rank within.
 START_DATE = None
 
 # %% [markdown]
@@ -104,6 +107,8 @@ START_DATE = None
 setup = yaml.safe_load((CASE_DIR / "config" / "setup.yaml").read_text())
 FAMILIES = families_from_config(setup)
 WINDOWS = setup["features"]["windows"]
+OSCILLATORS = setup["features"]["oscillators"]
+STATE = setup["features"]["state"]
 RANKED = setup["features"]["ranked"]
 REGIME_THRESHOLD = setup["features"]["regime_threshold"]
 DECISION_CYCLE = int(resolve_label_horizon("etfs", setup["labels"]["primary"], setup).rstrip("Dd"))
@@ -189,7 +194,9 @@ print(f"{len(yield_curve):,} sessions of 10y-2y spread")
 # `case_studies/utils`, shared with the other panel case studies, so `ret_126d` means one
 # construction and one denominator guard wherever it appears. What stays here is what is
 # specific to this universe: the skip-recent windows, the differences between horizons, and the
-# ratio of a short volatility window to a long one.
+# ratio of a short volatility window to a long one. The skip-recent pair counts both its start and
+# the stretch it drops in the month of sessions `config/setup.yaml` declares, so the month dropped
+# and the window it is dropped from cannot drift apart.
 
 
 # %%
@@ -201,12 +208,13 @@ def momentum_features(df: pl.DataFrame) -> pl.DataFrame:
         return_windows=WINDOWS["momentum"],
         volatility_windows=WINDOWS["volatility"],
     )
-    held = pl.col("close").shift(WINDOWS["skip_recent"]).over("symbol")
+    month = WINDOWS["skip_recent"]
+    held = pl.col("close").shift(month).over("symbol")
     return df.with_columns(
-        (held / pl.col("close").shift(252).over("symbol").clip(lower_bound=EPS) - 1).alias(
+        (held / pl.col("close").shift(12 * month).over("symbol").clip(lower_bound=EPS) - 1).alias(
             "skip_recent_12_1"
         ),
-        (held / pl.col("close").shift(126).over("symbol").clip(lower_bound=EPS) - 1).alias(
+        (held / pl.col("close").shift(6 * month).over("symbol").clip(lower_bound=EPS) - 1).alias(
             "skip_recent_6_1"
         ),
         (pl.col("ret_21d") - pl.col("ret_63d")).alias("mom_accel_short"),
@@ -229,22 +237,32 @@ def momentum_features(df: pl.DataFrame) -> pl.DataFrame:
 # %%
 def oscillator_features(df: pl.DataFrame) -> pl.DataFrame:
     """Bounded oscillators, moving-average ratios, normalized range and regime exponents."""
+    adx_p, stoch_p, aroon_p = OSCILLATORS["adx"], OSCILLATORS["stochastic"], OSCILLATORS["aroon"]
+    natr_p, chop_p, hurst_p = OSCILLATORS["natr"], OSCILLATORS["choppiness"], OSCILLATORS["hurst"]
+    ema_p, bb_p = OSCILLATORS["ema"], OSCILLATORS["bollinger"]
     df = df.with_columns(
-        rsi("close", period=7).over("symbol").alias("rsi_7"),
-        rsi("close", period=14).over("symbol").alias("rsi_14"),
-        macd("close", fast_period=12, slow_period=26).over("symbol").alias("macd_line"),
-        adx("high", "low", "close", period=14).over("symbol").alias("adx_14"),
-        cci("high", "low", "close", period=14).over("symbol").alias("cci_14"),
-        cci("high", "low", "close", period=21).over("symbol").alias("cci_21"),
-        stochastic("high", "low", "close", fastk_period=14).over("symbol").alias("stoch_k"),
-        aroon("high", "low", timeperiod=25).over("symbol").alias("_aroon"),
-        natr("high", "low", "close", period=14).over("symbol").alias("natr_14"),
-        choppiness_index("high", "low", "close", period=14).over("symbol").alias("chop_14"),
-        hurst_exponent("close", period=100).over("symbol").alias("hurst_100"),
-        (pl.col("close") / sma("close", period=50).over("symbol")).alias("sma_ratio_50"),
-        (pl.col("close") / sma("close", period=200).over("symbol")).alias("sma_ratio_200"),
-        (pl.col("close") / ema("close", period=26).over("symbol")).alias("ema_ratio_26"),
-        bollinger_bands("close", period=20).over("symbol").alias("_bb"),
+        *[rsi("close", period=p).over("symbol").alias(f"rsi_{p}") for p in OSCILLATORS["rsi"]],
+        macd("close", fast_period=OSCILLATORS["macd_fast"], slow_period=OSCILLATORS["macd_slow"])
+        .over("symbol")
+        .alias("macd_line"),
+        adx("high", "low", "close", period=adx_p).over("symbol").alias(f"adx_{adx_p}"),
+        *[
+            cci("high", "low", "close", period=p).over("symbol").alias(f"cci_{p}")
+            for p in OSCILLATORS["cci"]
+        ],
+        stochastic("high", "low", "close", fastk_period=stoch_p).over("symbol").alias("stoch_k"),
+        aroon("high", "low", timeperiod=aroon_p).over("symbol").alias("_aroon"),
+        natr("high", "low", "close", period=natr_p).over("symbol").alias(f"natr_{natr_p}"),
+        choppiness_index("high", "low", "close", period=chop_p)
+        .over("symbol")
+        .alias(f"chop_{chop_p}"),
+        hurst_exponent("close", period=hurst_p).over("symbol").alias(f"hurst_{hurst_p}"),
+        *[
+            (pl.col("close") / sma("close", period=p).over("symbol")).alias(f"sma_ratio_{p}")
+            for p in OSCILLATORS["sma"]
+        ],
+        (pl.col("close") / ema("close", period=ema_p).over("symbol")).alias(f"ema_ratio_{ema_p}"),
+        bollinger_bands("close", period=bb_p).over("symbol").alias("_bb"),
     )
     band = pl.col("_bb").struct.field("upper") - pl.col("_bb").struct.field("lower")
     return df.with_columns(
@@ -253,7 +271,7 @@ def oscillator_features(df: pl.DataFrame) -> pl.DataFrame:
         ),
         pl.when(band > 0)
         .then((pl.col("close") - pl.col("_bb").struct.field("lower")) / band)
-        .alias("bb_pctb_20"),
+        .alias(f"bb_pctb_{bb_p}"),
     ).drop(["_aroon", "_bb"])
 
 
@@ -271,23 +289,26 @@ def oscillator_features(df: pl.DataFrame) -> pl.DataFrame:
 # %%
 def drawdown_and_extremes(df: pl.DataFrame) -> pl.DataFrame:
     """Drawdown, on-balance volume and position in the 52-week range."""
+    obv_w, share_w, range_w = STATE["obv_zscore"], STATE["positive_share"], STATE["extremes"]
     df = drawdown_block(df, entity="symbol", windows=WINDOWS["drawdown"])
     df = df.with_columns(obv("close", "volume").over("symbol").alias("_obv"))
     return df.with_columns(
         (
-            (pl.col("_obv") - pl.col("_obv").rolling_mean(63).over("symbol"))
-            / pl.col("_obv").rolling_std(63).over("symbol").clip(lower_bound=EPS)
-        ).alias("obv_zscore_63d"),
+            (pl.col("_obv") - pl.col("_obv").rolling_mean(obv_w).over("symbol"))
+            / pl.col("_obv").rolling_std(obv_w).over("symbol").clip(lower_bound=EPS)
+        ).alias(f"obv_zscore_{obv_w}d"),
         (pl.col("log_return") > 0)
         .cast(pl.Float64)
-        .rolling_mean(63)
+        .rolling_mean(share_w)
         .over("symbol")
-        .alias("pct_positive_63d"),
+        .alias(f"pct_positive_{share_w}d"),
         (
-            pl.col("close") / pl.col("close").rolling_max(252).over("symbol").clip(lower_bound=EPS)
+            pl.col("close")
+            / pl.col("close").rolling_max(range_w).over("symbol").clip(lower_bound=EPS)
         ).alias("dist_52w_high"),
         (
-            pl.col("close") / pl.col("close").rolling_min(252).over("symbol").clip(lower_bound=EPS)
+            pl.col("close")
+            / pl.col("close").rolling_min(range_w).over("symbol").clip(lower_bound=EPS)
         ).alias("dist_52w_low"),
     ).drop("_obv")
 
@@ -304,6 +325,7 @@ def drawdown_and_extremes(df: pl.DataFrame) -> pl.DataFrame:
 # %%
 def equity_bond_correlation(df: pl.DataFrame) -> pl.DataFrame:
     """The trailing SPY-TLT return correlation, one row per date."""
+    corr_w = STATE["correlation"]
     return (
         df.filter(pl.col("symbol") == "SPY")
         .select("timestamp", pl.col("log_return").alias("_spy"))
@@ -317,8 +339,8 @@ def equity_bond_correlation(df: pl.DataFrame) -> pl.DataFrame:
         .sort("timestamp")
         .select(
             "timestamp",
-            pl.rolling_corr(pl.col("_spy"), pl.col("_tlt"), window_size=63).alias(
-                "corr_spy_tlt_63d"
+            pl.rolling_corr(pl.col("_spy"), pl.col("_tlt"), window_size=corr_w).alias(
+                f"corr_spy_tlt_{corr_w}d"
             ),
         )
     )
@@ -337,6 +359,7 @@ def equity_bond_correlation(df: pl.DataFrame) -> pl.DataFrame:
 # %%
 def yield_curve_state(df: pl.DataFrame) -> pl.DataFrame:
     """Curve level, regime flag and trailing z-score, on the session calendar."""
+    zscore_w = STATE["curve_zscore"]
     available = yield_curve.select(pl.col("timestamp").dt.offset_by("1d"), "slope").sort(
         "timestamp"
     )
@@ -350,8 +373,8 @@ def yield_curve_state(df: pl.DataFrame) -> pl.DataFrame:
             pl.when(pl.col("slope") > REGIME_THRESHOLD).then(1).otherwise(0).alias("regime"),
             pl.col("slope").alias("yield_curve_slope"),
             (
-                (pl.col("slope") - pl.col("slope").rolling_mean(252))
-                / pl.col("slope").rolling_std(252).clip(lower_bound=EPS)
+                (pl.col("slope") - pl.col("slope").rolling_mean(zscore_w))
+                / pl.col("slope").rolling_std(zscore_w).clip(lower_bound=EPS)
             ).alias("yield_curve_zscore"),
         )
     )
@@ -400,7 +423,7 @@ def gate_to_eligible(df: pl.DataFrame) -> pl.DataFrame:
 # None of the four blocks above needs the eligible cross-section: three read one fund's own
 # history, and the fourth reads two named funds and the Treasury series and broadcasts one value
 # per date. So they all run on every bar the ETF traded, before the gate removes any. The
-# relative-volume ratio belongs in this group for that reason:
+# relative-volume ratio runs in this group for the same reason:
 # its trailing mean has to see every bar, or a fund admitted to the universe this year divides by
 # the mean of its first few eligible days, and one that re-enters after a gap averages across the
 # gap.
@@ -482,21 +505,27 @@ print(f"{len(built):,} eligible bars carrying {len(feature_cols)} features")
 # a leading stretch of nulls as long as its lookback. The audit checks that length rather than
 # describing it: a column carrying a value before its window could have filled is reading bars
 # that do not exist, and that is the failure it raises on. It runs on the panel before the
-# eligibility gate, because the gate drops the early rows the warmup stretch is made of.
+# eligibility gate, because the gate drops the early rows the warmup stretch is made of. The
+# lengths it checks are the declared windows themselves rather than a second list, so no column can
+# be audited against a number the construction does not use.
 
 # %%
+longest_return = max(WINDOWS["momentum"])
+longest_vol = max(WINDOWS["volatility"])
+longest_drawdown = max(WINDOWS["drawdown"])
+trend_slow, hurst_p, obv_w = max(OSCILLATORS["sma"]), OSCILLATORS["hurst"], STATE["obv_zscore"]
 warmup_audit(
     per_entity,
     {
-        "ret_252d": 252,
-        "skip_recent_12_1": 252,
-        "sharpe_252d": 252,
-        "vol_252d": 252,
-        "dist_52w_high": 252,
-        "sma_ratio_200": 200,
-        "max_dd_126d": 126,
-        "hurst_100": 100,
-        "obv_zscore_63d": 63,
+        f"ret_{longest_return}d": longest_return,
+        "skip_recent_12_1": 12 * WINDOWS["skip_recent"],
+        f"sharpe_{longest_return}d": longest_return,
+        f"vol_{longest_vol}d": longest_vol,
+        "dist_52w_high": STATE["extremes"],
+        f"sma_ratio_{trend_slow}": trend_slow,
+        f"max_dd_{longest_drawdown}d": longest_drawdown,
+        f"hurst_{hurst_p}": hurst_p,
+        f"obv_zscore_{obv_w}d": obv_w,
     },
     entity="symbol",
 )
@@ -638,8 +667,8 @@ plot_cross_sectional_dispersion(
 #
 # Clustering on the distance $1 - |\rho|$ groups features that carry the same ordering, whatever
 # the sign. Above the cut two features are close enough that a linear model cannot separate
-# their contributions. This states the clusters; choosing one representative from each needs a
-# fold-aware criterion and belongs to `05_evaluation`.
+# their contributions. This states the clusters; `05_evaluation` picks one representative from
+# each with a fold-aware criterion.
 
 # %%
 clusters = plot_redundancy_clusters(
@@ -744,9 +773,9 @@ print(f"{len(set(clusters.values()))} redundancy clusters")
 # %% [markdown]
 # ## Key takeaways
 #
-# - **State the timing contract before writing the feature.** The register fixes each family's
-#   lookback and lag in the configuration, and the warmup assertion, the timing figure and the
-#   review a reader can run all read those numbers rather than re-deriving them from the code.
+# - **State the timing contract before writing the feature.** The configuration fixes each family's
+#   lookback and lag in the register and every window the construction runs, so the timing figure
+#   and the warmup assertion read those declarations rather than numbers retyped in the code.
 # - **Test the seal by construction, not by inspection.** Rebuilding the panel with later dates
 #   withheld and comparing values catches any transform that fits across the sample, including
 #   the ones nobody thought to flag.
