@@ -350,35 +350,37 @@ print(f"Carry data: {len(carry):,} product-dates")
 # %%
 ARIMA_BURNIN = 252
 ARIMA_REFIT_FREQ = 21
-
-arima_results = []
-arima_t0 = time.time()
-
 _carry_ts_dtype = carry.schema["timestamp"]
 
 
+# %% [markdown]
+# The carry frame carries `pl.Date`, so a bound written as a Python date is cast to the
+# column's own dtype; that is what makes an inclusive upper bound cover the last session.
+
+
+# %%
 def _date_lit(value) -> pl.Expr:
-    """Cast a Python date/timestamp to the carry frame's timestamp dtype.
-
-    The carry frame carries `pl.Date`, so casting the bound to the column's own
-    dtype is what makes the inclusive upper bound below cover the last session.
-    """
-
+    """Cast a Python date or timestamp to the carry frame's timestamp dtype."""
     return pl.lit(pd.Timestamp(value).date()).cast(_carry_ts_dtype)
 
 
-for fold_idx, split in enumerate(splits):
-    train_start = pd.Timestamp(split["train_start"]).date()
-    train_end = pd.Timestamp(split["train_end"]).date()
-    test_start = pd.Timestamp(split["val_start"]).date()
-    test_end = pd.Timestamp(split["val_end"]).date()
+# %% [markdown]
+# One fold: the eligible products, the walk length they share, and the forecasts the
+# library returns for every product-date inside the window. The walk length is uniform
+# across series, so the shortest eligible one sets it: every product walks over its last
+# (shortest length - burnin) rows, and one with more in-fold history loses the excess.
+# What that costs is measured under the seal cell.
 
+
+# %%
+def _arima_fold(split: dict, fold_idx: int) -> pl.DataFrame | None:
+    """One-step walk-forward ARIMA forecasts for every eligible product in one fold."""
     print(
-        f"\nFold {fold_idx}: train {train_start}→{train_end}, test {test_start}→{test_end}",
+        f"\nFold {fold_idx}: train {_as_date(split['train_start'])}→"
+        f"{_as_date(split['train_end'])}, test {_as_date(split['val_start'])}→"
+        f"{_as_date(split['val_end'])}",
         flush=True,
     )
-
-    # Build long-format input for all products in this fold
     in_window = (
         carry.filter(pl.col("product").is_in(ARIMA_PRODUCTS))
         .filter(
@@ -392,15 +394,12 @@ for fold_idx, split in enumerate(splits):
     eligible = series_lengths.filter(pl.col("len") >= ARIMA_BURNIN + 30)["product"].to_list()
     if not eligible:
         print("  no eligible products for fold")
-        continue
+        return None
     in_window = in_window.filter(pl.col("product").is_in(eligible))
 
-    # n_windows must be uniform across series, so the shortest eligible series sets it:
-    # every product walks over its last (shortest length - burnin) rows, and one with
-    # more in-fold history than that loses the excess too. Measured under the seal cell.
+    # The shortest eligible series sets the walk length, because it has to be uniform.
     min_len = int(series_lengths.filter(pl.col("product").is_in(eligible))["len"].min())
     n_windows = min_len - ARIMA_BURNIN
-
     fold_input = pd.DataFrame(
         {
             "unique_id": in_window["product"].to_list(),
@@ -408,24 +407,27 @@ for fold_idx, split in enumerate(splits):
             "y": in_window["carry_zscore"].to_numpy(),
         }
     )
-
-    sf = StatsForecast(
-        models=[AutoARIMA(season_length=1)],
-        freq="B",
-        n_jobs=-1,
+    cv = StatsForecast(models=[AutoARIMA(season_length=1)], freq="B", n_jobs=-1).cross_validation(
+        df=fold_input, h=1, step_size=1, n_windows=n_windows, refit=ARIMA_REFIT_FREQ
     )
-    cv = sf.cross_validation(
-        df=fold_input,
-        h=1,
-        step_size=1,
-        n_windows=n_windows,
-        refit=ARIMA_REFIT_FREQ,
-    )
+    print(f"  {len(eligible)} products fitted, n_windows={n_windows}", flush=True)
+    return _fold_forecasts(in_window, cv, fold_idx)
 
-    # Map results back per product, padding with NaN for the burn-in head
-    cv_pl = pl.from_pandas(cv).rename({"unique_id": "product", "ds": "timestamp"})
-    cv_pl = cv_pl.with_columns(pl.col("timestamp").cast(pl.Date))
-    fold_df = (
+
+# %% [markdown]
+# The library returns one row per forecast, and the burn-in head has none, so the
+# forecasts are joined back onto the fold's own rows and the head stays null.
+
+
+# %%
+def _fold_forecasts(in_window: pl.DataFrame, cv: pd.DataFrame, fold_idx: int) -> pl.DataFrame:
+    """Join one fold's forecasts back onto its rows and name the two features."""
+    cv_pl = (
+        pl.from_pandas(cv)
+        .rename({"unique_id": "product", "ds": "timestamp"})
+        .with_columns(pl.col("timestamp").cast(pl.Date))
+    )
+    return (
         in_window.select(["product", "timestamp"])
         .join(
             cv_pl.select(["product", "timestamp", "AutoARIMA", "y"]),
@@ -439,9 +441,18 @@ for fold_idx, split in enumerate(splits):
         )
         .select(["timestamp", "product", "arima_carry_forecast", "arima_carry_residual", "fold"])
     )
-    arima_results.append(fold_df)
-    print(f"  {len(eligible)} products fitted, n_windows={n_windows}", flush=True)
 
+
+# %% [markdown]
+# Every fold, in order.
+
+# %%
+arima_t0 = time.time()
+arima_results = [
+    fold_df
+    for fold_df in (_arima_fold(split, fold_idx) for fold_idx, split in enumerate(splits))
+    if fold_df is not None
+]
 arima_elapsed = time.time() - arima_t0
 
 # %%
@@ -779,8 +790,12 @@ def compute_filtered_probs(model: GaussianHMM, X: np.ndarray) -> np.ndarray:
     Uses the forward algorithm to avoid look-ahead bias inherent in
     smoothed (Viterbi/posterior) probabilities.
 
-    Note: Uses ``model._compute_log_likelihood()`` (private API, hmmlearn >=0.3).
-    If this breaks in a future version, replace with ``model.score_samples(X)``.
+    The emission density comes from ``model._compute_log_likelihood()``, which is
+    private to hmmlearn. The public functions that return a probability per state -
+    ``score_samples`` and ``predict_proba`` - return the **smoothed** posterior, which
+    reads the whole sequence and is the quantity this recursion exists to avoid. Where
+    the private call is unavailable, the density is the multivariate normal evaluated at
+    ``model.means_`` and ``model.covars_``, which is what the emission is.
     """
     framelogprob = model._compute_log_likelihood(X)
     n_samples = X.shape[0]
@@ -823,14 +838,22 @@ def compute_filtered_probs(model: GaussianHMM, X: np.ndarray) -> np.ndarray:
 # describes, how long the longest one runs, and what share of the missing
 # product-sessions a two-session hold fills. What the hold does not reach shows up as a
 # smaller basket, and the per-session basket count is printed under it.
+#
+# That measurement is what sets `HOLD_LAST_SETTLE_SESSIONS`, so it reads pre-holdout
+# sessions only. A number chosen by looking at sealed sessions is a parameter fitted on
+# them, whatever the code that consumes it does afterwards, and the observation series
+# the folds read stops at the seal for the same reason.
 
 # %%
 HOLD_LAST_SETTLE_SESSIONS = 2
 
-_carry_sessions = carry.select("timestamp").unique().sort("timestamp")["timestamp"].to_list()
+pre_seal_carry = carry.filter(pl.col("timestamp") < _date_lit(HOLDOUT_START))
+_carry_sessions = (
+    pre_seal_carry.select("timestamp").unique().sort("timestamp")["timestamp"].to_list()
+)
 _session_index = {d: i for i, d in enumerate(_carry_sessions)}
 _absence_runs = []
-for (_product,), _product_rows in carry.group_by("product"):
+for (_product,), _product_rows in pre_seal_carry.group_by("product"):
     _seen = np.sort(np.array([_session_index[d] for d in _product_rows["timestamp"].to_list()]))
     _gaps = np.diff(_seen) - 1
     _absence_runs.extend(int(g) for g in _gaps[_gaps > 0])
@@ -840,7 +863,7 @@ _held_cells = int(np.minimum(_absence_runs, HOLD_LAST_SETTLE_SESSIONS).sum())
 
 print(
     f"Interior absences: {len(_absence_runs):,} runs over {_missing_cells:,} product-sessions "
-    f"of {len(_carry_sessions) * carry['product'].n_unique():,}"
+    f"of {len(_carry_sessions) * pre_seal_carry['product'].n_unique():,}"
 )
 print(
     f"  one session: {(_absence_runs == 1).sum():,}   two: {(_absence_runs == 2).sum():,}   "
@@ -851,11 +874,18 @@ print(
     f"{_missing_cells:,} missing product-sessions ({100 * _held_cells / _missing_cells:.0f}%)"
 )
 
+# %% [markdown]
+# The basket itself: every product on every session, the hold applied forward, and the
+# average over whatever is present.
+
+# %%
 _basket_grid = (
-    carry.select("timestamp").unique().join(carry.select("product").unique(), how="cross")
+    pre_seal_carry.select("timestamp")
+    .unique()
+    .join(pre_seal_carry.select("product").unique(), how="cross")
 )
 held_carry = (
-    _basket_grid.join(carry, on=["product", "timestamp"], how="left")
+    _basket_grid.join(pre_seal_carry, on=["product", "timestamp"], how="left")
     .sort(["product", "timestamp"])
     .with_columns(pl.col("carry_pct").forward_fill(limit=HOLD_LAST_SETTLE_SESSIONS).over("product"))
 )
@@ -1269,17 +1299,16 @@ for col in temporal_cols:
 # %% [markdown]
 # ## 7. Save Temporal Features
 #
-# Before writing, three things are checked against the frame rather than asserted
-# about it: the panel key is unique, no fold's rows escape its own window, and the
-# columns that are populated inside the sealed region are exactly the ones that are
-# allowed to be.
+# Three properties of the frame are asserted before it is written: the panel key is
+# unique, no fold's rows escape its own window, and the columns that are populated
+# inside the sealed region are exactly the ones that are allowed to be.
 #
 # That last check is the one worth reading. ARIMA and the HMM both estimate
 # parameters, and both are confined to their fold, so every sealed-date cell they
 # own must be null. FFT estimates nothing - it is a rolling transform over past
 # observations - so its sealed-date cells are populated on purpose, and a downstream
-# holdout evaluation needs them. A count is printed per column so the distinction is
-# visible rather than argued.
+# holdout evaluation needs them. The cell prints the sealed-region count per column,
+# which is where that split shows up.
 
 # %%
 key = ["fold", "timestamp", "product", "position"]
