@@ -35,10 +35,11 @@
 # Chapter 8, Sections 8.1-8.6. Reads split- and dividend-adjusted daily bars via `load_etfs()`,
 # the Treasury constant-maturity series via `load_macro()`, the tradability gate
 # `eligibility.csv` from [`01_feasibility_analysis`](01_feasibility_analysis.ipynb), and
-# `config/setup.yaml`. Writes `features/financial.parquet` with a `.digest.json` sidecar, read
-# by [`04_model_based_features`](04_model_based_features.ipynb), which builds regime and
-# memory-preserving features on top of it, and by
+# `config/setup.yaml`. Writes `features/financial.parquet` with a `.digest.json` sidecar, read by
 # [`05_evaluation`](05_evaluation.ipynb), which tests fold by fold whether any of it predicts.
+# [`04_model_based_features`](04_model_based_features.ipynb) builds a second matrix from the same
+# prices, of features that are themselves model outputs, and `05_evaluation` evaluates the two
+# together.
 
 # %%
 """ETFs: Feature Engineering."""
@@ -51,7 +52,7 @@ import yaml
 from ml4t.engineer.features.momentum import adx, aroon, cci, macd, rsi, stochastic
 from ml4t.engineer.features.regime import choppiness_index, hurst_exponent
 from ml4t.engineer.features.trend import ema, sma
-from ml4t.engineer.features.volatility import natr
+from ml4t.engineer.features.volatility import bollinger_bands, natr
 from ml4t.engineer.features.volume import obv
 
 from case_studies.utils.artifact_digest import value_digest, write_artifact
@@ -240,17 +241,17 @@ def oscillator_features(df: pl.DataFrame) -> pl.DataFrame:
         (pl.col("close") / sma("close", period=50).over("symbol")).alias("sma_ratio_50"),
         (pl.col("close") / sma("close", period=200).over("symbol")).alias("sma_ratio_200"),
         (pl.col("close") / ema("close", period=26).over("symbol")).alias("ema_ratio_26"),
-        pl.col("close").rolling_mean(20).over("symbol").alias("_mid"),
-        pl.col("close").rolling_std(20).over("symbol").alias("_sd"),
+        bollinger_bands("close", period=20).over("symbol").alias("_bb"),
     )
+    band = pl.col("_bb").struct.field("upper") - pl.col("_bb").struct.field("lower")
     return df.with_columns(
         (pl.col("_aroon").struct.field("up") - pl.col("_aroon").struct.field("down")).alias(
             "aroon_diff"
         ),
-        pl.when(pl.col("_sd") > 0)
-        .then((pl.col("close") - (pl.col("_mid") - 2 * pl.col("_sd"))) / (4 * pl.col("_sd")))
+        pl.when(band > 0)
+        .then((pl.col("close") - pl.col("_bb").struct.field("lower")) / band)
         .alias("bb_pctb_20"),
-    ).drop(["_aroon", "_mid", "_sd"])
+    ).drop(["_aroon", "_bb"])
 
 
 # %% [markdown]
@@ -289,20 +290,18 @@ def drawdown_and_extremes(df: pl.DataFrame) -> pl.DataFrame:
 
 
 # %% [markdown]
-# ### C.4 Cross-asset state, macro state and cross-sectional position
+# ### C.4 Cross-asset state and macro state
 #
 # The SPY-TLT correlation and the curve slope are one number per date, shared by every ETF. A
 # rolling window reads row order rather than the timestamp column, so the pair is re-sorted after
-# the join that builds it, and the curve joins backward in time so a market holiday carries the
-# previous session's spread forward and never a later one's. Three carrier features are then also
-# carried as their percentile within the date; ranking all eight horizons would add nothing,
-# because eight highly correlated returns carry one ordering between them.
+# the join that builds it, and the curve is joined backward in time so a market holiday carries
+# the previous session's spread forward and never a later one's.
 
 
 # %%
-def regime_and_state(df: pl.DataFrame) -> pl.DataFrame:
-    """Equity-bond correlation and yield-curve state, broadcast to every row."""
-    pair = (
+def equity_bond_correlation(df: pl.DataFrame) -> pl.DataFrame:
+    """The trailing SPY-TLT return correlation, one row per date."""
+    return (
         df.filter(pl.col("symbol") == "SPY")
         .select("timestamp", pl.col("log_return").alias("_spy"))
         .join(
@@ -320,17 +319,25 @@ def regime_and_state(df: pl.DataFrame) -> pl.DataFrame:
             ),
         )
     )
-    # Stamped with its availability date, not its observation date. `config/setup.yaml`
-    # declares the macro policy as `alfred_initial_release_close_lagged`: a value dated t
-    # is available for a decision at the close of t+1, which the calendar-day offset makes
-    # explicit. The series is then reduced to the trading calendar before the z-score's
-    # window runs, because the register counts every family's lookback in trading sessions
-    # and the Treasury frame carries a row for every calendar day - 252 rows of it span
-    # about 174 sessions, not 252.
+
+
+# %% [markdown]
+# The Treasury spread is the one input that is not on the tape at the decision. Each value is
+# stamped with the session it becomes available on - `config/setup.yaml` declares the macro policy
+# as `alfred_initial_release_close_lagged`, so a value dated $t$ is available at the close of
+# $t+1$ - and the stamped series is then reduced to the trading calendar before the z-score's
+# window runs. The register counts every family's lookback in trading sessions, and the Treasury
+# frame carries a row for every calendar day, so a window run over it before that reduction would
+# be counting weekends.
+
+
+# %%
+def yield_curve_state(df: pl.DataFrame) -> pl.DataFrame:
+    """Curve level, regime flag and trailing z-score, on the session calendar."""
     available = yield_curve.select(pl.col("timestamp").dt.offset_by("1d"), "slope").sort(
         "timestamp"
     )
-    curve = (
+    return (
         df.select("timestamp")
         .unique()
         .sort("timestamp")
@@ -345,13 +352,32 @@ def regime_and_state(df: pl.DataFrame) -> pl.DataFrame:
             ).alias("yield_curve_zscore"),
         )
     )
+
+
+# %% [markdown]
+# Both state frames carry one row per date, so a left join broadcasts each to every ETF trading
+# that day without changing the panel's row count.
+
+
+# %%
+def regime_and_state(df: pl.DataFrame) -> pl.DataFrame:
+    """Equity-bond correlation and yield-curve state, broadcast to every row."""
     return (
-        df.join(pair, on="timestamp", how="left")
-        .join(curve, on="timestamp", how="left")
+        df.join(equity_bond_correlation(df), on="timestamp", how="left")
+        .join(yield_curve_state(df), on="timestamp", how="left")
         .sort(["symbol", "timestamp"])
     )
 
 
+# %% [markdown]
+# ### C.5 The tradability gate
+#
+# `01_feasibility_analysis` decided, one fund-year at a time, which ETFs traded at enough volume
+# to be worth ranking. Applying that here is a semi-join on the row's own calendar year, which
+# filters and cannot duplicate a row.
+
+
+# %%
 def gate_to_eligible(df: pl.DataFrame) -> pl.DataFrame:
     """Drop the rows the annual tradability gate excludes, before anything ranks them."""
     return (
@@ -365,14 +391,19 @@ def gate_to_eligible(df: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def per_entity_features(df: pl.DataFrame) -> pl.DataFrame:
-    """Everything computed from one ETF's own history, gate not yet applied.
+# %% [markdown]
+# ### C.6 What each ETF's own history produces
+#
+# The four blocks above all read one fund at a time, so they run on every bar the ETF traded,
+# before the gate removes any. The relative-volume ratio belongs in this group for that reason:
+# its trailing mean has to see every bar, or a fund admitted to the universe this year divides by
+# the mean of its first few eligible days, and one that re-enters after a gap averages across the
+# gap.
 
-    The relative-volume ratio is here rather than after the gate: its trailing mean
-    has to read every bar the ETF traded, or an ETF admitted to the universe this
-    year divides by a mean of its first few eligible days, and one that re-enters
-    after a gap averages across the gap. Only the clip is a cross-sectional step.
-    """
+
+# %%
+def per_entity_features(df: pl.DataFrame) -> pl.DataFrame:
+    """Everything computed from one ETF's own history, gate not yet applied."""
     return (
         df.pipe(momentum_features)
         .pipe(oscillator_features)
@@ -382,6 +413,17 @@ def per_entity_features(df: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+# %% [markdown]
+# ### C.7 The two steps taken within a date
+#
+# A percentile and a clip are properties of the cross-section they are taken over, so both run
+# after the gate: ranking an ETF against one the strategy cannot trade moves the number written
+# for every ETF that it can. Three carrier features are carried as their percentile within the
+# date; ranking all eight horizons would add nothing, because eight highly correlated returns
+# carry one ordering between them.
+
+
+# %%
 def clip_and_rank(df: pl.DataFrame) -> pl.DataFrame:
     """The two within-date steps, over the eligible cross-section only."""
     clipped = clip_within_date(
@@ -392,17 +434,26 @@ def clip_and_rank(df: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def build_features(df: pl.DataFrame) -> pl.DataFrame:
-    """The whole construction, as one function Section D can re-run on a shorter panel.
+# %% [markdown]
+# ### C.8 The construction as one function
+#
+# The three groups run in that order - per entity, then the gate, then within the date - and
+# wrapping them in one function is what lets D.3 re-run the identical construction on a shorter
+# panel and compare the results value by value.
 
-    The eligibility gate sits after everything computed per entity and before the two
-    statistics computed within a date. A percentile and a clip are properties of the
-    cross-section they are taken over, so an ETF the strategy cannot trade must not be in
-    that cross-section: ranking against it moves the number written for every ETF that is.
-    """
+
+# %%
+def build_features(df: pl.DataFrame) -> pl.DataFrame:
+    """The whole construction, as one function Section D can re-run on a shorter panel."""
     return df.pipe(per_entity_features).pipe(gate_to_eligible).pipe(clip_and_rank)
 
 
+# %% [markdown]
+# The panel is built once here in two stages, because D.2 audits the warmup on the ungated frame:
+# the gate drops the early rows the warmup stretch is made of.
+
+
+# %%
 EXCLUDED = {"symbol", "timestamp", "open", "high", "low", "close", "volume", "log_return"}
 per_entity = per_entity_features(prices)
 built = per_entity.pipe(gate_to_eligible).pipe(clip_and_rank)
@@ -472,8 +523,10 @@ seal.filter(pl.col("column").is_in(["ret_126d", "ret_126d_rank", "yield_curve_zs
 # The panel key is `symbol` + `timestamp`. Raw OHLC, volume and the intermediate log return are
 # excluded: they are the inputs the features are made of, and a model handed the contemporaneous
 # log return beside a label derived from the same prices would be reading its own answer. One
-# null policy is applied once - a row is kept when the longest carrier feature has warmed up,
-# which is the point past which every family is dense.
+# null policy is applied once - a row is kept when the six-month risk-adjusted carrier has warmed
+# up. Most of the warmup stretch is already gone by then, because the eligibility gate admits a
+# fund only from its second year, so what stays thin is the 252-session families, and F1 shows
+# where.
 
 # %%
 features = (
@@ -628,9 +681,9 @@ plot_persistence(
     ),
     alt=(
         "Two panels. On the left, autocorrelation against lag: the six-month return, the "
-        "three-month volatility and the six-month risk-adjusted return are all still above "
-        "0.7 at 42 sessions, while the one-month return reaches zero at exactly 21 sessions - "
-        "the length of its own window - and the 14-day oscillator levels off near 0.2. The "
+        "three-month volatility and the six-month risk-adjusted return decay slowly and are all "
+        "still above 0.6 at 42 sessions, while the one-month return reaches zero at about 21 "
+        "sessions - the length of its own window - and the 14-day oscillator falls below 0.1. The "
         "bootstrap ribbon around each curve is only a few hundredths wide. On the right, the "
         "cross-sectional rank correlation between consecutive rebalances separates the features "
         "sharply: about 0.95 for the three-month volatility and 0.85 for the two six-month "
@@ -666,7 +719,7 @@ print(f"Wrote {display_path(FEATURES_DIR / 'financial.parquet')}")
 
 # %% [markdown] tags=["results"]
 # The matrix carries **57 features** on **396,186 rows** across **99 ETFs**, from **2007-01-03**
-# to **2025-12-31**, under content digest **dacbd047e121f224**. Cutting the redundancy tree
+# to **2025-12-31**, under content digest **de36d366fc1614c0**. Cutting the redundancy tree
 # leaves **22 clusters**, so well over half the columns repeat an ordering another column
 # already carries.
 
