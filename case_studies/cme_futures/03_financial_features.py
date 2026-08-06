@@ -89,21 +89,24 @@ warnings.filterwarnings("ignore")
 CASE_DIR = get_case_study_dir("cme_futures")
 FEATURES_DIR = CASE_DIR / "features"
 
+# %% [markdown]
+# One parameter, the first session to read. Left unset it reads the whole panel, and setting it
+# shortens the window. That is the only dimension there is to shorten: the universe is 30 products
+# by construction, and the cross-sectional families below need the whole cross-section to rank
+# within, so there is no product cap beside it.
+
 # %% tags=["parameters"]
-# Production runs START_DATE as None; CI overrides it to shorten the window. There is no product
-# cap: the universe is 30 products by construction and the cross-sectional families below need the
-# whole cross-section to rank within.
 START_DATE = None
 
 # %% [markdown]
 # ## Configuration
 #
-# Every window, the ranked-column mapping, the composite definitions, the sector map, the decision
-# horizon and the holdout boundary are declared in `config/setup.yaml` and bound here. A window
-# retyped in the notebook is a second source of truth for a decision the register, the warmup
-# assertion and the timing figure all have to agree on. The horizon fixes how far the persistence
-# figure has to look, because a feature has to hold its ordering for at least one decision cycle to
-# be tradable at that cadence.
+# Every window, the ranked-column mapping, the two averaged composites, the sector map, the decision
+# horizon and the holdout boundary are declared in `config/setup.yaml` and bound here, so the
+# construction code and the register cannot disagree about how far back a family reads. The other
+# four composites are built on top of those two and are defined in C.5. The horizon fixes how far
+# the persistence figure has to look, because a feature has to hold its ordering for at least one
+# decision cycle to be tradable at that cadence.
 
 # %%
 setup = yaml.safe_load((CASE_DIR / "config" / "setup.yaml").read_text())
@@ -134,7 +137,10 @@ print(f"Holdout starts {HOLDOUT_START}; Section D rebuilds the panel without it"
 # The hypothesis is cross-sectional and it is about the shape of the curve: among 30 CME products
 # spanning equity index, rates, energy, metals, currencies, grains and livestock, the ones whose
 # near contract trades above the deferred one earn the roll that shape implies, and go on earning
-# it over the following week. Three things follow.
+# it over the following week. The 30 are a fixed list in `config/setup.yaml`, applied to every date
+# in the sample rather than reconstructed as of each one: membership is the universe that trades
+# today, and a product listed part-way through the sample simply has no rows before it listed.
+# Three things follow.
 #
 # The **carrier** is carry, and it is the one family here that is not a function of past returns.
 # It is quoted directly, so it needs no lookback at all - the smoothing, the z-score and the change
@@ -201,9 +207,14 @@ print(f"{bars['timestamp'].min()} to {bars['timestamp'].max()}")
 # two say different things about where the pressure on it sits. Both are one value per
 # product-date, shared by the three positions, and both read `raw_close` for the reason B gives.
 #
+# A product-date on which the second contract did not trade has no carry at all. Those dates are
+# dropped before the smoothing windows run, so one missing quote empties the smoothed level for
+# that date alone instead of for the three weeks that follow it, and they return as rows with a
+# null carry when the curve is joined back onto the panel.
+#
 # There is no library call for either. `ml4t.engineer.features` covers statistics of a single price
-# series, and a term structure is a relation between contemporaneous series, so this subsection is
-# the one place in the notebook where the construction is local rather than imported.
+# series, and a term structure is a relation between contemporaneous series, so both are written
+# out here rather than imported.
 
 
 # %%
@@ -221,10 +232,8 @@ def term_structure(bars: pl.DataFrame) -> pl.DataFrame:
                 "curve_curvature_norm"
             ),
         )
-        # The windows below span the sessions on which the curve was quoted, not calendar
-        # sessions: a product-date where the second contract did not trade has no carry, and
-        # keeping it would null the smoothed level for the three weeks that follow it. The
-        # left join in `build_features` puts those dates back with a null carry.
+        # Windows below span quoted sessions rather than calendar sessions; the left join in
+        # `build_features` puts the unquoted dates back with a null carry.
         .drop_nulls("carry_pct")
     )
     band = LEVEL["carry_regime_band"]
@@ -325,10 +334,11 @@ def price_features(bars: pl.DataFrame) -> pl.DataFrame:
 # %% [markdown]
 # ### C.3 Trend and range
 #
-# Where a contract sits against its own moving averages and its own 52-week extremes. `rsi_14`
-# comes from `ml4t.engineer.features.momentum`, which applies Wilder's recursive smoothing to
-# prices; a simple moving average of the same gains and losses is a different oscillator under the
-# same name, and a reader carrying a column name between chapters is carrying a claim.
+# Where a contract sits against its own moving averages, its one-year high and its six-month low.
+# `rsi_14` comes from `ml4t.engineer.features.momentum`, which applies Wilder's recursive smoothing
+# to the average gain and the average loss; a simple moving average of the same gains and losses is
+# a different oscillator under the same name, and a reader carrying a column name between chapters
+# is carrying a claim.
 #
 # The library calls return NaN where their window has not filled, and polars treats NaN as a value
 # rather than as missing: a rank over such a column puts every warmup row at the top of the
@@ -475,11 +485,13 @@ print(f"{len(built):,} rows carrying {len(feature_cols)} features")
 #
 # Four kinds of operation appear above. A **rolling** window - every return, volatility, moving
 # average, extreme, oscillator and carry z-score - ends at its own row and reads a fixed number of
-# sessions backward within one product and contract position. A **shift** reads exactly one earlier
-# row of the same series. A **contemporaneous** relation - carry and curvature - reads three tenors
-# of the same product on the same date and no other date at all. A **cross-sectional** statistic -
-# the twelve percentiles - is taken with `.over(["timestamp", "position"])`, so it reads every
-# product quoted at that position on that date and nothing dated before or after it.
+# sessions backward within one product and contract position. A **shift** reads a single earlier
+# row of the same series, a declared number of sessions back. A **contemporaneous** relation -
+# carry and curvature - reads three tenors of the same product on the same date and no other date
+# at all. A **cross-sectional** statistic - the twelve percentiles - is taken with
+# `.over(["timestamp", "position"])`, and the within-sector carry rank over those two plus the
+# sector, so each reads only products quoted at that position on that date and nothing dated
+# before or after it.
 #
 # None of the four is fitted: no bound, scaler or encoder here has parameters estimated once and
 # applied to every row. D.2 checks the windows; D.3 checks all four at once.
@@ -488,7 +500,9 @@ print(f"{len(built):,} rows carrying {len(feature_cols)} features")
 #
 # A trailing window cannot produce a value until it has enough sessions to fill. The audit checks
 # that length rather than describing it: a column carrying a value before its window could have
-# filled is reading sessions that do not exist, and that is the failure it raises on.
+# filled is reading sessions that do not exist, and that is the failure it raises on. The expected
+# warmup is stated per column, because the register carries one lookback per family and that is the
+# longest of the columns in it; each column is checked against its own window.
 #
 # What the audit checks is when a column may first carry a value, which for most of these columns
 # is also the extent of the history it reads. `rsi_14` is the exception: Wilder smoothing is
@@ -556,9 +570,9 @@ seal.filter(pl.col("column").is_in(["carry_zscore_126d", "mom_rank_252d", "carry
 # its own answer. `log_return` goes with them, as the intermediate the volatility family
 # standardizes rather than a feature.
 #
-# One null policy is applied once: a row is kept when the two shortest-window carriers, the
-# one-month return and the one-month volatility, have both warmed up. The longer families fill in
-# above that point, which is what F1 shows.
+# One null policy is applied once: a row is kept when the one-month return and the one-month
+# volatility have both warmed up. The longer families fill in above that point, which is what F1
+# shows.
 
 # %%
 features = (
@@ -582,9 +596,12 @@ register_frame(FAMILIES, feature_cols).select(["family", "columns", "role", "rep
 # smoothed curvature, which needs a third settlement quoted beside the front two: a product-date
 # without one has no curvature, and it empties the smoothing window that follows it.
 
+# %% [markdown]
+# The boundary those shares are measured past is the register's own longest lookback, counted
+# forward from the panel's first session, so it is a declared number rather than a date read off
+# the values.
+
 # %%
-# The warmup boundary is the register's own longest lookback counted forward from the panel's
-# first session - a declared number, not a date read off the values.
 sessions = bars["timestamp"].unique().sort()
 WARMUP_END = sessions[max(f.lookback for f in FAMILIES)]
 coverage = family_coverage(features, assignment, every="1mo")
@@ -624,10 +641,11 @@ plot_coverage_through_time(
     subtitle="Monthly non-null share per feature family",
     alt=(
         "Line chart of non-null share by feature family by month, on a y-axis running from "
-        "zero to one. The composite and cross-sectional families sit at zero until the end of "
-        "2011 and then jump to near one at the marked warmup boundary. Every other family "
-        "rises through 2011 and all of them then sit between about 0.9 and one for the rest of "
-        "the sample, with term structure the lowest and slightly ragged throughout."
+        "zero to one. The calendar family is flat at one from the first month. The composite "
+        "family sits at zero until the marked warmup boundary at the end of 2011 and then "
+        "jumps to near one. The other six start between about 0.17 and 0.57 in early 2011 and "
+        "climb through the year. From the boundary on, every family sits between about 0.9 and "
+        "one, with term structure the lowest and slightly ragged throughout."
     ),
 )
 
@@ -681,9 +699,10 @@ plot_feature_distributions(
         "Six histograms in two rows. The three level features - the raw annualized carry, its "
         "smoothed version and its one-month change - are all sharply peaked at zero with long "
         "thin tails to either side. The 63-session z-score below them is a broad, roughly "
-        "symmetric bell spanning about minus three to three. The two percentiles are close to "
-        "uniform across their range, the within-sector one reduced to a few tall spikes "
-        "because a sector holds only three to six products to rank within."
+        "symmetric bell spanning about minus three to three. The unconditional percentile is "
+        "close to uniform across its range; the within-sector one is reduced to a handful of "
+        "tall spikes between about 14 and 86, because a sector holds only three to six "
+        "products and a percentile over so few takes only a few values."
     ),
 )
 
@@ -715,9 +734,9 @@ plot_cross_sectional_dispersion(
 # ### F5. Redundancy structure
 #
 # Clustering on the distance $1 - |\rho|$ groups features that carry the same ordering, whatever
-# the sign. Above the cut two features are close enough that a linear model cannot separate their
-# contributions. This states the clusters; choosing one representative from each needs a fold-aware
-# criterion and belongs to `05_evaluation`.
+# the sign. Two features that join at a distance shorter than the drawn cut are close enough that a
+# linear model cannot separate their contributions. This states the clusters; choosing one
+# representative from each needs a fold-aware criterion and is done in `05_evaluation`.
 
 # %%
 CUT = 0.7
@@ -728,13 +747,20 @@ clusters = plot_redundancy_clusters(
     title="One horizon is one ordering under several names",
     subtitle=r"Average linkage on $1 - |\rho_s|$, cut drawn at $|\rho_s| = 0.7$",
     alt=(
-        "Dendrogram of every feature in the matrix. The clusters below the cut are horizon "
-        "blocks that mix levels with their percentiles: the six-month return, its Sharpe, its "
-        "sign and both of their percentiles join at very small distances, and the same happens "
-        "at the one-year horizon and again for the carry level with its rank, its regime "
-        "indicator and the long-short signal. The volatility windows form one cluster with the "
-        "volatility percentile. The calendar features and the variance ratio attach only near "
-        "the root, sharing an ordering with nothing else."
+        "Dendrogram of every feature in the matrix, with the cut drawn as a vertical dashed "
+        "line. Four of the clusters that close inside it are organized by horizon - 21, 63, "
+        "126 and 252 sessions - and each holds that horizon's return, its Sharpe and the "
+        "percentiles the matrix carries of them, with the trend sign in the three longer ones, "
+        "the oscillator and the two shorter moving-average ratios in the 21-session one, both "
+        "composites and the 200-session ratio in the 126-session one, and skip-month momentum "
+        "in the 252-session one. Five smaller clusters also close inside the cut: the carry "
+        "level with its percentile, its regime indicator and the long-short signal; the two "
+        "carry z-scores with their interaction term; the three volatility windows with the "
+        "Yang-Zhang estimator, the volatility percentile and the risk-adjusted score; the "
+        "curvature level with its percentile; and the day-of-year, month-sine and quarter "
+        "encodings with each other. The variance ratio, the roll-week flag, the month-cosine "
+        "encoding and the two volatility ratios attach only near the root, sharing an ordering "
+        "with nothing else."
     ),
 )
 
@@ -779,14 +805,16 @@ plot_persistence(
     title="Carry's ordering is the least stable across rebalances",
     subtitle=f"Front month; median over products to {4 * DECISION_CYCLE} sessions",
     alt=(
-        "Two panels. On the left, autocorrelation against lag: all five features start near one "
-        "and decay over twenty sessions. The six-month return and the one-month volatility fall "
-        "slowest, to roughly 0.6, while the carry z-score falls fastest and reaches zero; the raw "
-        "carry drops steeply over the first ten sessions and then flattens near 0.27, and the "
-        "oscillator ends near 0.2. The bootstrap ribbon is widest around the raw carry and narrow "
-        "elsewhere. On the right, the cross-sectional rank correlation between consecutive weekly "
-        "rebalances puts the one-month volatility highest at nearly one and the raw carry lowest "
-        "at roughly 0.6, with the oscillator, the six-month return and the carry z-score between."
+        "Two panels. On the left, autocorrelation against lag: four of the five features start "
+        "near one and the raw carry starts near 0.8, and all of them decay over twenty sessions. "
+        "The three-month return and the one-month volatility fall slowest, to roughly 0.6, while "
+        "the carry z-score falls fastest and reaches zero; the raw carry drops steeply over the "
+        "first ten sessions and then flattens near 0.26, and the oscillator ends near 0.2. The "
+        "bootstrap ribbon is widest around the raw carry and narrow elsewhere. On the right, the "
+        "cross-sectional rank correlation between consecutive weekly rebalances puts the "
+        "one-month volatility highest at nearly one and the raw carry lowest at roughly 0.6, "
+        "with the three-month return, the carry z-score and the oscillator in between, in "
+        "that order."
     ),
 )
 
@@ -844,7 +872,8 @@ fig.show()
 # strategy actually ranks. The date is the most recent one on which all 30 products quoted both of
 # the contracts carry is measured between: a snapshot missing a third of the universe would show a
 # cross-section no decision was ever taken over. The regime band declared in the configuration is
-# what separates the three colours, and the vertical scale is what a single ranking has to absorb.
+# what separates the three colours; a product inside the band draws a bar too short to see, which
+# is what being inside it means. The vertical scale is what a single ranking has to absorb.
 
 # %%
 REGIME = {1: "backwardation", 0: "flat", -1: "contango"}
@@ -894,7 +923,7 @@ print(f"Wrote {display_path(FEATURES_DIR / 'financial.parquet')}, digest {record
 # ## Key takeaways
 #
 # - **State the timing contract before writing the feature.** The register fixes each family's
-#   lookback and lag in the configuration, and the warmup assertion, the timing figure and the
+#   lookback and lag in the configuration, and the timing figure, the warmup boundary and the
 #   review a reader can run all read those numbers rather than re-deriving them from the code.
 # - **Match the price series to the question.** A spread between two tenors needs the settled
 #   prices and a return needs the roll-adjusted ones. Using one series for both measures roll
