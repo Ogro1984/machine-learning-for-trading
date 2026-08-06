@@ -59,7 +59,9 @@ from ml4t.diagnostic.splitters.calendar import TradingCalendar
 from plotly.subplots import make_subplots
 from scipy.optimize import minimize
 from statsmodels.tsa.arima.model import ARIMA
+from threadpoolctl import threadpool_limits
 
+from case_studies.utils.artifact_digest import value_digest, write_artifact
 from data import load_fx_pairs
 from utils.artifact_specs import load_setup_config, resolve_label_buffer
 from utils.cv_splits import generate_cv_splits, load_evaluation_config
@@ -71,7 +73,7 @@ logging.getLogger("hmmlearn.base").setLevel(logging.ERROR)
 
 # %% tags=["parameters"]
 CASE_STUDY_ID = "fx_pairs"
-# Use 0 for all symbols/folds. Test mode uses 3 symbols and 2 folds.
+# Use 0 for all symbols/folds. The reduced run uses 5 symbols and 2 folds.
 MAX_SYMBOLS = 0
 MAX_FOLDS = 0
 # Test mode uses 50 iterations and 3 HMM restarts.
@@ -167,12 +169,10 @@ print(f"Period: {dates[0]} to {dates[-1]}")
 #
 # The boundaries come from `generate_cv_splits` reading the label frame and the
 # window in `setup.yaml`. This is the same route the downstream loader takes, so
-# a `fold` id in this artifact selects the same window there as it does here.
-#
-# Deriving the folds here rather than replaying a stored splits file is what makes
-# that true. A stored array cannot track a changed calendar or a changed label
-# buffer, and the `fold` id is only an id: nothing downstream would report that the
-# window it selects is not the one the features were fitted on.
+# a `fold` id in this artifact selects the same window there as it does here. The
+# `fold` id is only an id: nothing downstream re-checks that the window it selects
+# is the one the features were fitted on, so deriving both from the same call is
+# what keeps them the same window.
 
 # %% tags=[]
 all_dates = sorted(prices["timestamp"].unique().to_list())
@@ -195,6 +195,12 @@ print(
     f"{LABEL_HORIZON_SESSIONS}; holdout opens {HOLDOUT_START}"
 )
 
+# %% [markdown] tags=[]
+# Each split arrives as four dates. The session counts beside them are how many of this
+# notebook's own trading sessions fall inside each window, which is what the minimum
+# training length in section 3 is checked against.
+
+# %% tags=[]
 label_frame = pl.read_parquet(LABELS_DIR / f"{PRIMARY_LABEL}.parquet")
 raw_folds = generate_cv_splits(
     label_frame.select("timestamp").unique().sort("timestamp"),
@@ -236,9 +242,11 @@ for f in folds:
 #
 # `fx_pairs` writes features for the cross-validation folds only, so every bar stops
 # to the left of the rule; a downstream stage that needs a holdout vintage builds one
-# with `append_holdout_fold_if_needed` (`utils/modeling.py:688`). The gap between each
-# blue bar and its amber bar is the label buffer: those sessions update the filter
-# state but are written to neither split.
+# with `append_holdout_fold_if_needed` (`utils/modeling.py:688`).
+#
+# The label buffer printed above separates each training bar from its validation bar.
+# At one session against a fifteen-year axis it is narrower than a pixel here, so it
+# is a number to read rather than a gap to look for.
 
 # %% tags=[]
 fig = go.Figure()
@@ -266,6 +274,11 @@ for f in folds:
         )
         _seen.add(kind)
 
+# %% [markdown] tags=[]
+# The holdout is drawn on the same axis: shaded from the date it opens to the end of the
+# price file, with a rule at the boundary itself.
+
+# %% tags=[]
 fig.add_vrect(
     x0=HOLDOUT_START.isoformat(),
     x1=max(all_dates).isoformat(),
@@ -279,8 +292,7 @@ fig.update_layout(
     title=(
         "No fold's parameters come from the right of its own training bar"
         "<br><sup>Dashed rule is the holdout start; the shaded region is sealed."
-        "<br>No bar crosses it - this notebook emits CV folds only."
-        "<br>The gap before each amber bar is the label buffer.</sup>"
+        "<br>No bar crosses it - this notebook emits CV folds only.</sup>"
     ),
     xaxis_title="Session",
     yaxis_title="",
@@ -404,6 +416,13 @@ def fit_kalman_mle(train_prices: np.ndarray, maxiter: int = 300) -> tuple[float,
 # validation. The one-session label buffer updates the state but is not emitted as
 # a train or validation row. At time $t$, the update uses only observations through
 # $t$.
+#
+# The path's first session is filtered but not emitted. A recursion has to start
+# somewhere, and it starts at the first observed price with a zero slope, so on that
+# session the forecast equals the observation: the innovation is identically zero, the
+# slope is the initial zero, and the trend is the price minus itself. Those are not
+# small values, they are the prior showing through, and nothing downstream could tell
+# them apart from a session on which the price landed exactly on its forecast.
 
 
 # %% tags=[]
@@ -423,8 +442,11 @@ def extract_kalman_features(fold: dict, symbol: str) -> tuple[list[dict], dict |
     train_prices = sym_log_prices[train_mask]
     path_prices = sym_log_prices[path_mask]
     path_dates = [d for d, include in zip(sym_dates, path_mask, strict=True) if include]
+    # i > 0 drops the prior; see the note above.
     emit_idx = [
-        i for i, d in enumerate(path_dates) if d <= fold["train_end"] or d >= fold["val_start"]
+        i
+        for i, d in enumerate(path_dates)
+        if i > 0 and (d <= fold["train_end"] or d >= fold["val_start"])
     ]
     if len(train_prices) < 252 or sum(val_mask) < 10:
         return [], None
@@ -564,6 +586,13 @@ usd_daily = usd_daily.with_columns(pl.col("usd_ret").rolling_std(21).alias("usd_
 
 print(f"USD factor series: {len(usd_daily):,} dates")
 
+# %% [markdown] tags=[]
+# `hmmlearn` does not expose a filtered probability. `predict_proba` returns the smoothed
+# posterior, which conditions on the whole series including the sessions after the one being
+# labelled, so the forward recursion is written out below. It reads the emission likelihoods
+# through `model._compute_log_likelihood`, which is private: an `hmmlearn` release is free
+# to rename it, and this cell is where that would surface.
+
 
 # %% tags=[]
 def compute_filtered_probs_manual(model: GaussianHMM, X: np.ndarray) -> np.ndarray:
@@ -595,23 +624,34 @@ def compute_filtered_probs_manual(model: GaussianHMM, X: np.ndarray) -> np.ndarr
 # %% [markdown] tags=[]
 # Multiple deterministic restarts reduce sensitivity to local likelihood maxima.
 # Fits whose final likelihood step decreases are excluded rather than silently used.
+#
+# A seed is not enough to make this fit reproducible, and the difference matters because the
+# feature file is digested by its values. `GaussianHMM` initialises through scikit-learn's
+# k-means, whose Lloyd iterations sum over the sample in parallel; addition is not
+# associative in floating point, so the initial means depend on how the work happened to be
+# split across threads, and expectation-maximisation carries that difference into the
+# transition matrix and every filtered probability. `random_state` fixes the draw, not the
+# schedule. Holding the fit to one thread fixes the schedule as well, and it costs seconds
+# here because the series is one column of daily returns. The Kalman and ARIMA fits are left
+# alone: both already return identical parameters from one process to the next.
 
 
 # %% tags=[]
 def fit_best_hmm(X_train: np.ndarray) -> tuple[GaussianHMM, float, int]:
-    """Return the best stable training-only HMM fit."""
+    """Return the highest-likelihood stable training-only HMM fit."""
     best_ll = -np.inf
     best_model = None
     unstable = 0
     for seed in range(N_HMM_RESTARTS):
         try:
-            model = GaussianHMM(
-                n_components=HMM_N_STATES,
-                covariance_type="full",
-                n_iter=100,
-                random_state=seed,
-                tol=1e-4,
-            ).fit(X_train)
+            with threadpool_limits(limits=1):
+                model = GaussianHMM(
+                    n_components=HMM_N_STATES,
+                    covariance_type="full",
+                    n_iter=100,
+                    random_state=seed,
+                    tol=1e-4,
+                ).fit(X_train)
             history = list(model.monitor_.history)
             final_delta = history[-1] - history[-2] if len(history) >= 2 else 0.0
             # Relative to the likelihood being stepped on: an absolute nat threshold
@@ -655,8 +695,12 @@ def extract_hmm_features(fold: dict) -> tuple[list[dict], GaussianHMM, np.ndarra
             "timestamp": hmm_date,
             "fold": fold["fold"],
             "hmm_regime_prob_high_vol": float(filtered[i, order[1]]),
-            "hmm_regime_transition_5d": float(
-                filtered[i, order[1]] - filtered[i - 5, order[1]] if i >= 5 else 0.0
+            # Null, not zero, for the first five sessions of the path: there is no
+            # session five back to difference against. The panel already carries rows on
+            # which this difference is genuinely zero because the filtered probability
+            # did not move, and a zero here would be indistinguishable from those.
+            "hmm_regime_transition_5d": (
+                float(filtered[i, order[1]] - filtered[i - 5, order[1]]) if i >= 5 else None
             ),
         }
         for i, hmm_date in enumerate(path_dates)
@@ -691,10 +735,20 @@ HMM_SCALE = 100.0  # decimal returns -> percent, so the fixed regularizers stay 
 HMM_MIN_COVAR = GaussianHMM().min_covar  # added to the initial covariance
 HMM_COVARS_PRIOR = GaussianHMM().covars_prior  # additive term in the M-step numerator
 
-valid_usd = usd_daily.drop_nulls(subset=["usd_ret", "usd_vol_21d"])
+# The factor series is cut at the holdout boundary before anything reads it. Every fold
+# path already ends to the left of that boundary, so this removes no session any model
+# is fitted on or filtered over - what it removes is the holdout's contribution to the
+# variance printed below, which is the measurement the scale choice is argued from.
+valid_usd = usd_daily.drop_nulls(subset=["usd_ret", "usd_vol_21d"]).filter(
+    pl.col("timestamp") < HOLDOUT_START
+)
 valid_dates = valid_usd["timestamp"].to_list()
 _native = valid_usd.select(["usd_ret", "usd_vol_21d"]).to_numpy()
 usd_arr = _native * HMM_SCALE
+print(
+    f"USD factor series sealed at {HOLDOUT_START}: {len(valid_dates):,} sessions, "
+    f"{valid_dates[0]} to {valid_dates[-1]}"
+)
 
 # %% [markdown] tags=[]
 # Both comparisons are against the variance of the return column the HMM actually sees.
@@ -742,14 +796,14 @@ for fold in folds:
             "log_likelihood": float(best_ll),
         }
     )
-    print(f"  HMM fold {fold['fold']}: {len(rows)} dates (train+validation), best LL={best_ll:.1f}")
+    print(f"  HMM fold {fold['fold']}: {len(rows)} dates (train+validation), max LL={best_ll:.1f}")
 print(f"HMM unstable restarts excluded: {unstable_hmm_fits}")
 
 
 # %% [markdown] tags=[]
-# `best_model` and `order` are what the fold loop finished on, which is `folds[-1]`:
-# fold 0 covers the most recent validation year, so the matrix below is the one fitted
-# on the oldest training window. Each row is the state the session starts in and each column
+# The matrix below belongs to the last fold in the list. Fold 0 covers the most recent
+# validation year, so that is the fit made on the oldest training window, and the number
+# printed beside it names which. Each row is the state the session starts in and each column
 # the probability of the next session's state, so the diagonal is persistence and the
 # expected run length of a state is $1/(1-p)$.
 
@@ -822,20 +876,22 @@ print(
 # span orders of magnitude by construction.
 #
 # **Read the observation-noise line before the others.** In most folds it sits near the
-# level noise, which is the decomposition the model is meant to make. In some folds it
-# drops by ten orders of magnitude, to a number that is zero for every practical
-# purpose. That is the Nelder-Mead search running the likelihood off the end
-# of its own parameter: with `R` at zero the filter believes each observed price
-# exactly, the level becomes the price, the innovation becomes zero, and
-# `kalman_smoothness`, which is one over the state variance, goes as large as the
-# floating-point floor allows. Those folds emit features on a different scale from the
-# rest, and this is the figure that shows it. It is a limitation of the fit and not of
-# the seal: nothing about it reaches across a fold boundary.
+# level noise, which is the decomposition the model is meant to make. In the folds the cell
+# below names it falls instead, by the factor printed there, to a number that is zero for
+# every practical purpose. That is the Nelder-Mead search running the likelihood off the end
+# of its own parameter: with `R` at zero the filter believes each observed price exactly, so
+# the filtered level is the price and the state variance the filter reports goes to zero.
+# `kalman_smoothness` is one over that variance, so in those folds it saturates at the
+# constant its denominator is floored with, and the range printed below is the spread that
+# produces. Within a fold the column is still a ranking; across folds it is not one scale.
+# It is a limitation of the fit and not of the seal: nothing about it reaches across a fold
+# boundary.
 #
-# The right panel is the HMM's two self-transition probabilities. Drawn as
-# probabilities they are four traces within a hundredth of one another and of the top
-# of the axis, so they are drawn as the expected run length each one implies,
-# $1/(1-p_{\text{stay}})$ - the same quantity `hmm_regime_transition_5d` depends on.
+# The right panel is the HMM's two self-transition probabilities. Both sit close enough
+# to one that drawing them as probabilities would put two traces near the top of the axis
+# with the difference between them invisible, so each is drawn as the expected run length
+# it implies, $1/(1-p_{\text{stay}})$ - the same quantity `hmm_regime_transition_5d`
+# depends on. The transformation is what makes the fold-to-fold movement readable.
 #
 # Refitting the ARIMA per pair produces AR and MA coefficients with no market-level
 # counterpart, so it has no line here.
@@ -853,6 +909,43 @@ kalman_param_summary = (
     .sort("fold")
 )
 hmm_param_df = pl.DataFrame(hmm_params).sort("fold")
+
+# %% [markdown] tags=[]
+# How far the observation noise moves is a scalar, and a log axis spanning twenty orders
+# of magnitude is not where a reader should have to estimate one. A fold counts as zeroed
+# when its median `R` falls more than six orders below the largest fold's, which separates
+# the search failure from ordinary fold-to-fold movement. The last line prices what that
+# does to the feature the variance feeds.
+
+# %% tags=[]
+_r = kalman_param_summary["observation_noise"]
+_zero_threshold = float(_r.max()) * 1e-6
+_zeroed = kalman_param_summary.filter(pl.col("observation_noise") < _zero_threshold)
+_intact = kalman_param_summary.filter(pl.col("observation_noise") >= _zero_threshold)
+print("Observation noise R, median across pairs, by fold:")
+print(
+    f"  folds fitting normally  {sorted(_intact['fold'].to_list())}: "
+    f"{_intact['observation_noise'].min():.2e} to {_intact['observation_noise'].max():.2e}"
+)
+if len(_zeroed):
+    _drop = float(_intact["observation_noise"].min()) / float(_zeroed["observation_noise"].max())
+    print(
+        f"  folds where it went to zero {sorted(_zeroed['fold'].to_list())}: "
+        f"{_zeroed['observation_noise'].min():.2e} to "
+        f"{_zeroed['observation_noise'].max():.2e}"
+    )
+    print(f"  the fall is a factor of {_drop:.1e}, {np.log10(_drop):.1f} orders of magnitude")
+print(
+    f"Level noise moves by a factor of "
+    f"{float(kalman_param_summary['level_noise'].max() / kalman_param_summary['level_noise'].min()):.2f}"
+    f" across folds; slope noise by "
+    f"{float(kalman_param_summary['slope_noise'].max() / kalman_param_summary['slope_noise'].min()):.1f}"
+)
+_smoothness = kalman_df.group_by("fold").agg(pl.col("kalman_smoothness").median()).sort("fold")
+print(
+    f"Median kalman_smoothness by fold spans {_smoothness['kalman_smoothness'].min():.2e} to "
+    f"{_smoothness['kalman_smoothness'].max():.2e}"
+)
 
 # %% tags=[]
 fig = make_subplots(
@@ -892,6 +985,11 @@ for column, name, color in (
         row=1,
         col=2,
     )
+
+# %% [markdown] tags=[]
+# The two panels carry different units, so each axis is set on its own.
+
+# %% tags=[]
 fig.update_yaxes(title_text="Variance (log scale)", type="log", row=1, col=1)
 fig.update_yaxes(title_text="Expected run length (sessions)", rangemode="tozero", row=1, col=2)
 fig.update_xaxes(title_text="Fold (0 = most recent)", row=1, col=1)
@@ -1053,15 +1151,77 @@ print(
 print(f"Features: {temporal_feature_cols}")
 
 # %% [markdown] tags=[]
+# ### What the Joins Left Behind
+#
+# The duplicate-key assertion above catches a join that multiplies rows. It cannot catch
+# the opposite: a left join that matches nothing writes a null and conserves the row
+# count exactly, so the key stays unique while the column stops being a measurement.
+#
+# The HMM is market-level and is joined onto the per-pair frame on `(timestamp, fold)`.
+# Its input needs a 21-session window to produce a volatility estimate, so the earliest
+# fold begins before the factor series does. Those rows are reported rather than dropped:
+# the level probability is missing there and the Kalman and ARIMA columns are not.
+#
+# The audit asserts the property that decides whether the gap matters: a warmup reaches
+# only into the opening of a fold's training window, so no validation row may be missing
+# a value. A null that reached a validation row would be a mismatched join key wearing a
+# warmup's shape, and it would sit in the rows section 8 scores.
+
+# %% tags=[]
+val_windows = pl.DataFrame(
+    [{"fold": f["fold"], "val_start": f["val_start"], "val_end": f["val_end"]} for f in folds]
+)
+validation_rows = temporal_df.join(val_windows, on="fold", how="inner").filter(
+    pl.col("timestamp").is_between(pl.col("val_start"), pl.col("val_end"), closed="both")
+)
+null_census = temporal_df.select(
+    [pl.col(c).null_count().alias(c) for c in temporal_feature_cols]
+).to_dicts()[0]
+val_nulls = validation_rows.select(
+    [pl.col(c).null_count().alias(c) for c in temporal_feature_cols]
+).to_dicts()[0]
+
+for column, n_null in null_census.items():
+    if not n_null:
+        continue
+    missing = temporal_df.filter(pl.col(column).is_null())
+    print(
+        f"  {column}: {n_null:,} null of {len(temporal_df):,} "
+        f"({n_null / len(temporal_df):.3%}), {missing['timestamp'].n_unique()} sessions, "
+        f"folds {sorted(missing['fold'].unique().to_list())}, "
+        f"latest {missing['timestamp'].max()}"
+    )
+assert not any(val_nulls.values()), (
+    f"a validation row is missing a feature value: { {c: n for c, n in val_nulls.items() if n} }"
+)
+print(
+    f"Columns fully populated: {sum(1 for n in null_census.values() if not n)} "
+    f"of {len(temporal_feature_cols)}; "
+    f"nulls in the {len(validation_rows):,} validation rows: 0"
+)
+
+# %% [markdown] tags=[]
 # ## 7. Save Temporal Features
+#
+# The parquet is written with a digest sidecar, the same record `03_financial_features`
+# writes beside its own matrix. The digest is taken over feature values rather than file
+# bytes, so a rerun that changes nothing leaves it alone and a changed fit moves it. Its
+# `inputs` field names the price frame these features were filtered from.
 
 # %% tags=[]
 output_path = FEATURES_DIR / "model_based.parquet"
 
 FEATURES_DIR.mkdir(parents=True, exist_ok=True)
-temporal_df.write_parquet(output_path)
+record = write_artifact(
+    temporal_df,
+    output_path,
+    keys=["timestamp", "symbol", "fold"],
+    written_by="case_studies/fx_pairs/04_model_based_features.py",
+    inputs={"load_fx_pairs:4h": value_digest(prices)},
+)
 print(f"Saved: {output_path.relative_to(CASE_DIR)}")
 print(f"  Shape: {temporal_df.shape}")
+print(f"  Digest: {record['digest']}")
 # %% [markdown] tags=[]
 # ## 8. Incremental Evaluation
 #
@@ -1167,7 +1327,6 @@ if feature_names:
     print(f"Naive |t| > 1.96: {n_naive_sig}")
     print(f"HAC p < 0.05: {n_hac_sig}")
     print(f"BH-FDR q < 0.05: {n_fdr_sig}")
-    print(eval_summary)
 else:
     eval_summary = pl.DataFrame(
         schema={
@@ -1183,6 +1342,12 @@ else:
     )
     n_fdr_sig = 0
     print(f"Validation IC omitted: no date reaches {MIN_PAIRS_PER_DATE} pairs in this run.")
+
+# %% [markdown] tags=[]
+# The same screen in full, one row per feature, sorted by the size of the estimate.
+
+# %% tags=[]
+eval_summary
 
 # %% [markdown] tags=[]
 # ### Validation IC Provides No Standalone Selection Rule
@@ -1209,14 +1374,14 @@ if len(eval_summary):
     # about it follows the same branch as the colour.
     leader_significant = bool(eval_summary["significant_fdr05"][0])
     leader_note = (
-        f"{leader} carries the largest |IC| and does survive the screen."
+        f"{leader} carries the largest |IC| and is significant after the screen."
         if leader_significant
-        else f"Gold marks {leader}, the largest |IC|; it does not survive the screen."
+        else f"Gold marks {leader}, the largest |IC|; it is not significant after the screen."
     )
     ic_title = (
-        "Some model-based features survive FDR on out-of-sample folds"
+        "Some model-based features are significant after FDR control"
         if n_fdr_sig
-        else "No model-based feature survives FDR on out-of-sample folds"
+        else "No model-based feature is significant after FDR control"
     ) + (
         f"<br><sup>{len(feature_names)} of {len(temporal_feature_cols)} features scored:"
         " a cross-sectional IC cannot rank the two"
@@ -1333,6 +1498,11 @@ else:
 #   with parameters estimated before it.
 # - The HMM is fitted on one market-level series, so its two columns take the same
 #   value for every pair on a date and carry no cross-sectional information.
+# - `kalman_smoothness` inverts the filter's state variance, and in a linear Gaussian
+#   model that variance follows a recursion in the noise parameters and the session
+#   index alone - it never reads a price. Within a fold the column therefore ranks pairs
+#   by the noise their own fit estimated, not by anything that happened in the window
+#   being scored.
 # - The ARIMA order is fixed at $(1,0,1)$ for every pair and fold rather than selected
 #   per pair, so the residual is a surprise relative to one assumed dynamic.
 # - The screen in section 8 measures each feature on its own. What the set adds
@@ -1347,7 +1517,7 @@ print(f"Canonical folds:              {len(folds)}")
 if len(eval_summary):
     top_result = eval_summary.row(0, named=True)
     print(f"Features with cross-sectional variation: {len(feature_names)}")
-    print(f"Surviving BH-FDR at 5%:                  {n_fdr_sig}")
+    print(f"Significant after BH-FDR at 5%:          {n_fdr_sig}")
     print(
         f"Largest absolute validation estimate:    {top_result['feature']} "
         f"(IC {top_result['ic_mean']:+.4f}, HAC t {top_result['hac_tstat']:+.2f})"
