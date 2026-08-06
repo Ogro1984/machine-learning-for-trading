@@ -134,8 +134,10 @@ print(f"Holdout opens {HOLDOUT_START}, and seals the label endpoint")
 #
 # Spot FX has no exchange close, so a daily bar is a convention rather than an observation.
 # The provider delivers four-hour bars stamped in UTC; the decision cadence is defined at the
-# New York 5pm rollover, and for eight hours out of every twenty-four the two clocks put a
-# bar on different calendar days. `TradingCalendar`, on the venue calendar
+# New York 5pm rollover, which falls at 21:00 or 22:00 UTC depending on daylight saving. The
+# bar that opens at the rollover therefore still carries the previous UTC date while already
+# belonging to the next session, so one four-hour bar in every six sits on the wrong calendar
+# day. `TradingCalendar`, on the venue calendar
 # `setup.yaml::decision.session_calendar` declares, assigns each four-hour bar to the session
 # it actually traded in, and the daily close is the last bar of that session rather than the
 # last bar before midnight UTC. Aggregating on the UTC date
@@ -538,10 +540,14 @@ print(
 # %% [markdown]
 # ## H. Artifacts and the audit record
 #
-# Each label is written with a digest sidecar beside it, recording the content digest of the
-# values written, the row count, the key columns, the notebook that wrote it and the digest
-# of the price data it was built from. That last field is what ties a label to its data
-# vintage.
+# Each label file gets a digest sidecar beside it: a small JSON record whose job is to make
+# two runs of this notebook distinguishable, so that a label rebuilt against a refreshed
+# download can never be mistaken for the one a stored result was computed from.
+#
+# It records five things. The content digest fingerprints the values written. The row count
+# and the key columns describe the shape those values came in. The writer names this
+# notebook. The `inputs` field carries the digest of the price data the label was built from,
+# and that is the one that ties a label to its data vintage.
 #
 # The folds that train models are derived from the timeline of the label parquet written
 # here, spaced by the walk-forward window `config/setup.yaml` declares, so which rows land in
@@ -582,11 +588,13 @@ for label_name, horizon in HORIZONS.items():
 #
 # 1. **Put the bars on the session clock the cadence is defined in before measuring
 #    anything.** Spot FX has no exchange close, so the daily bar is a convention; aggregating
-#    on the UTC date instead of the venue session moves a third of every day into the wrong
-#    row, and every shift after that inherits the error.
-# 2. **Assert the window, do not describe it.** An incomplete window, a window spanning a
-#    hole in a pair's quoting history and a label crossing a pair boundary all fail without
-#    raising and leave plausible numbers behind.
+#    on the UTC date instead of the venue session moves the bar that opens at the rollover
+#    into the wrong row, and every shift after that inherits the error.
+# 2. **Write the window's properties as executable assertions, not as prose.** An incomplete
+#    window, a window spanning a hole in a pair's quoting history and a label crossing a pair
+#    boundary all produce plausible numbers without raising, so a sentence claiming they do
+#    not happen is never tested, while an `assert` next to the construction fails the run the
+#    first time one of them does.
 # 3. **Seal a diagnostic on the label's endpoint.** A row observed before the holdout whose
 #    outcome resolves inside it is a holdout row, so the usable boundary is the boundary
 #    minus the horizon, counted on each pair's own sessions.
