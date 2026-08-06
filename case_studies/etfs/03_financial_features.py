@@ -122,8 +122,8 @@ print(f"Holdout starts {HOLDOUT_START}; Section D rebuilds the panel without it"
 # The **carrier** is trailing relative performance, so the matrix holds returns and
 # risk-adjusted returns at eight horizons rather than one - which horizon the effect lives at
 # is an empirical question, not a modelling assumption. The skip-recent construction drops the
-# most recent month from the long window, because that month reverses where the twelve before
-# it continue.
+# most recent month from the six- and twelve-month windows, because that month reverses where
+# the ones before it continue.
 #
 # The **conditioning** is regime: a cross-asset rotation only works while the assets disagree,
 # so the matrix also carries volatility, drawdown, trend strength, the equity-bond correlation
@@ -132,8 +132,10 @@ print(f"Holdout starts {HOLDOUT_START}; Section D rebuilds the panel without it"
 # and what no assertion can recover from the values.
 #
 # The **representation** matters as much as the quantity. A raw return has a distribution that
-# drifts with the volatility of the period, so the three carrier features are also carried as
-# cross-sectional percentiles, comparable across dates by construction.
+# drifts with the volatility of the period, so the three features `config/setup.yaml` lists as
+# ranked - the six-month return, its risk-adjusted version and the three-month volatility - are
+# carried as cross-sectional percentiles as well as levels, comparable across dates by
+# construction.
 #
 # The register is declared in `config/setup.yaml`, one row per family: what it reads, how far
 # back, and with what delay. A `lag` of zero means the input is on the tape at the decision
@@ -152,11 +154,12 @@ register_frame(FAMILIES).select(
 # ## B. Inputs and their observability
 #
 # Daily bars are split- and dividend-adjusted, so a trailing return spans a corporate action
-# without a jump. Eligibility is a per-year tradability gate holding the cross-section to ETFs
-# that traded at volume that year, rather than letting a fund listed in 2019 appear in a 2011
-# ranking. The Treasury series arrives on a dense daily calendar that carries the last published
-# value across weekends, so C.4 stamps each value with the session it becomes available on and
-# reduces it to the trading calendar before any window runs over it.
+# without a jump. Eligibility is a per-year tradability gate admitting a fund to a year on the
+# volume it traded the *previous* one, so membership is decided by what was already known and a
+# fund listed in 2019 cannot appear in a 2011 ranking. The Treasury series arrives on a dense
+# daily calendar that carries the last published value across weekends, so C.4 stamps each value
+# with the session it becomes available on and reduces it to the trading calendar before any
+# window runs over it.
 
 # %%
 prices = (
@@ -182,11 +185,11 @@ print(f"{len(yield_curve):,} sessions of 10y-2y spread")
 #
 # ### C.1 Momentum, volatility and their differences
 #
-# The trailing return, volatility and risk-adjusted return block is shared with the other
-# panel case studies, because three of them had computed it character for character with five
-# different denominator guards between them. What stays here is what is specific to this
-# universe: the skip-recent windows, the differences between horizons, and the ratio of a short
-# volatility window to a long one.
+# The trailing return, volatility and risk-adjusted return block comes from
+# `case_studies/utils`, shared with the other panel case studies, so `ret_126d` means one
+# construction and one denominator guard wherever it appears. What stays here is what is
+# specific to this universe: the skip-recent windows, the differences between horizons, and the
+# ratio of a short volatility window to a long one.
 
 
 # %%
@@ -392,10 +395,12 @@ def gate_to_eligible(df: pl.DataFrame) -> pl.DataFrame:
 
 
 # %% [markdown]
-# ### C.6 What each ETF's own history produces
+# ### C.6 What is computable before the gate
 #
-# The four blocks above all read one fund at a time, so they run on every bar the ETF traded,
-# before the gate removes any. The relative-volume ratio belongs in this group for that reason:
+# None of the four blocks above needs the eligible cross-section: three read one fund's own
+# history, and the fourth reads two named funds and the Treasury series and broadcasts one value
+# per date. So they all run on every bar the ETF traded, before the gate removes any. The
+# relative-volume ratio belongs in this group for that reason:
 # its trailing mean has to see every bar, or a fund admitted to the universe this year divides by
 # the mean of its first few eligible days, and one that re-enters after a gap averages across the
 # gap.
@@ -403,7 +408,7 @@ def gate_to_eligible(df: pl.DataFrame) -> pl.DataFrame:
 
 # %%
 def per_entity_features(df: pl.DataFrame) -> pl.DataFrame:
-    """Everything computed from one ETF's own history, gate not yet applied."""
+    """Everything computable before the gate: per-fund history plus the broadcast state."""
     return (
         df.pipe(momentum_features)
         .pipe(oscillator_features)
@@ -418,9 +423,9 @@ def per_entity_features(df: pl.DataFrame) -> pl.DataFrame:
 #
 # A percentile and a clip are properties of the cross-section they are taken over, so both run
 # after the gate: ranking an ETF against one the strategy cannot trade moves the number written
-# for every ETF that it can. Three carrier features are carried as their percentile within the
-# date; ranking all eight horizons would add nothing, because eight highly correlated returns
-# carry one ordering between them.
+# for every ETF that it can. The three ranked features are carried as their percentile within
+# the date; ranking all eight return horizons would add nothing, because eight highly correlated
+# returns carry one ordering between them.
 
 
 # %%
@@ -554,10 +559,11 @@ plot_coverage_through_time(
     title="No family is ever more than about one percent thin",
     subtitle="Monthly non-null share per feature family, on an axis scaled to the data",
     alt=(
-        "Line chart of non-null share by feature family on a y-axis spanning roughly 0.985 to "
-        "one. Most families sit exactly at one throughout. The long-window families - momentum, "
-        "risk-adjusted momentum, extremes - dip by up to about one percent in scattered months, "
-        "and no family is ever materially incomplete."
+        "Line chart of non-null share by feature family on a y-axis spanning roughly 0.986 to "
+        "one. Six of the ten families sit exactly at one throughout. The four that do not - "
+        "extremes and consistency, momentum, volatility, risk-adjusted momentum, all built on "
+        "252-session windows - dip in three or four months before 2012 and nowhere else, the "
+        "deepest to about 0.987, and no family is ever materially incomplete."
     ),
 )
 
@@ -596,10 +602,11 @@ plot_feature_distributions(
     subtitle="Trailing return and risk-adjusted return, display tails clipped at 0.5%",
     alt=(
         "Six histograms in two rows. Along the top the trailing returns broaden from a narrow "
-        "right-skewed peak spanning about plus or minus 0.2 at 21 sessions to a wide body "
-        "reaching 0.75 at 252. Below, the annualized risk-adjusted returns move the other way, "
-        "from roughly minus five to ten at 21 sessions down to minus two to three at 252, and "
-        "are close to symmetric at every horizon."
+        "right-skewed peak spanning about minus 0.22 to 0.21 at 21 sessions to a wide body "
+        "running from about minus 0.55 to 0.88 at 252. Below, the annualized risk-adjusted "
+        "returns move the other way, from roughly minus eight to eleven at 21 sessions in to "
+        "about minus two to four at 252, and stay broadly bell-shaped with a mild right tail "
+        "at every horizon."
     ),
 )
 
@@ -618,8 +625,10 @@ plot_cross_sectional_dispersion(
     subtitle="10th-90th percentile of the six-month trailing return across the eligible universe",
     alt=(
         "Shaded band of the 10th to 90th percentile of six-month trailing return by month, with "
-        "the median drawn through it. The band is a few tens of percent wide in calm periods "
-        "and widens sharply in 2020 and again in 2022."
+        "the median drawn through it. The band is about 0.2 to 0.3 wide in calm periods. It is "
+        "widest through 2008 and 2009, at about 0.65, when the median also falls to minus 0.4, "
+        "and it widens again to about 0.47 in 2020. Later moves, including 2022, stay closer to "
+        "the calm-period width."
     ),
 )
 
@@ -640,9 +649,12 @@ clusters = plot_redundancy_clusters(
     subtitle=r"Average linkage on $1 - |\rho|$, cut drawn at $|\rho| = 0.7$",
     alt=(
         "Dendrogram of every feature in the matrix. Neighbouring horizons join at very small "
-        "distances - the five- and ten-day returns with their risk-adjusted twins, the six- and "
-        "nine-month returns with the 200-day trend ratio - but the short-horizon block and the "
-        "long-horizon block only merge near the root, and the volatility, oscillator and macro "
+        "distances - the five- and ten-day returns with their risk-adjusted twins, the six-month "
+        "return with its risk-adjusted twin, its skip-recent version and the 200-day trend ratio "
+        "- and the bounded oscillators join that shortest-horizon block rather than standing "
+        "apart from it. The nine- and twelve-month returns form a block of their own that stays "
+        "separate from the six-month one at the cut and joins it only further out; the "
+        "short-horizon and long-horizon blocks join later still. Volatility and the macro "
         "features attach as separate branches."
     ),
 )
