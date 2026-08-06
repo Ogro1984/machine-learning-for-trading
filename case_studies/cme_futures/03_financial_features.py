@@ -578,7 +578,9 @@ register_frame(FAMILIES, feature_cols).select(["family", "columns", "role", "rep
 # The matrix carries **62 features** on **310,947 rows** across **30 products** at three contract
 # positions, from **2011-02-01** to **2025-12-31**. The null policy dropped **1,912 rows**. Past the
 # warmup boundary at **2011-12-21** the thinnest family in any month is **0.906** covered, which is
-# momentum: a contract listed part-way through the sample has no one-year return yet.
+# term structure, the lowest family in every month past the boundary. Its thinnest column is the
+# smoothed curvature, which needs a third settlement quoted beside the front two: a product-date
+# without one has no curvature, and it empties the smoothing window that follows it.
 
 # %%
 # The warmup boundary is the register's own longest lookback counted forward from the panel's
@@ -592,8 +594,19 @@ print(
 )
 print(f"{features['timestamp'].min()} to {features['timestamp'].max()}, warmup ends {WARMUP_END}")
 print(f"{len(built) - len(features):,} rows dropped by the null policy")
+families = sorted(set(assignment.values()))
+thinnest = min(families, key=lambda c: floor[c].min())
+lowest_each_month = [min(families, key=lambda c: row[c]) for row in floor.iter_rows(named=True)]
+past_warmup = features.filter(pl.col("timestamp") >= WARMUP_END)
+in_family = [c for c, family in assignment.items() if family == thinnest]
+thinnest_column = min(in_family, key=lambda c: past_warmup[c].is_not_null().mean())
 print(
-    f"thinnest family-month past warmup {min(floor[c].min() for c in set(assignment.values())):.3f}"
+    f"thinnest family-month past warmup {floor[thinnest].min():.3f}, in {thinnest}, "
+    f"the lowest family in {lowest_each_month.count(thinnest)} of {floor.height} months"
+)
+print(
+    f"thinnest column in that family {thinnest_column}, "
+    f"{past_warmup[thinnest_column].is_not_null().mean():.3f} covered"
 )
 
 # %% [markdown]
@@ -614,7 +627,7 @@ plot_coverage_through_time(
         "zero to one. The composite and cross-sectional families sit at zero until the end of "
         "2011 and then jump to near one at the marked warmup boundary. Every other family "
         "rises through 2011 and all of them then sit between about 0.9 and one for the rest of "
-        "the sample, with momentum the lowest and slightly ragged throughout."
+        "the sample, with term structure the lowest and slightly ragged throughout."
     ),
 )
 
@@ -670,7 +683,7 @@ plot_feature_distributions(
         "thin tails to either side. The 63-session z-score below them is a broad, roughly "
         "symmetric bell spanning about minus three to three. The two percentiles are close to "
         "uniform across their range, the within-sector one reduced to a few tall spikes "
-        "because a sector holds only four to six products to rank within."
+        "because a sector holds only three to six products to rank within."
     ),
 )
 
