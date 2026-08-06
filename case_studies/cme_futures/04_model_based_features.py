@@ -994,8 +994,8 @@ def _fit_hmm_fold(portfolio_df: pl.DataFrame, split: dict[str, str], fold_idx: i
         "persist_low": float(transmat[0, 0]),
         "persist_high": float(transmat[1, 1]),
         "n_train": int(len(X_train)),
-        # The last date the parameters above saw. Carried so the seal cell can check
-        # it against the fold's own train_end rather than trust the filter overhead.
+        # The last date the parameters above saw; the seal cell compares it against
+        # the fold's own train_end.
         "train_last": train_carry["timestamp"].max(),
     }
 
@@ -1188,9 +1188,9 @@ if len(hmm_param_df) > 0:
 
 # %% [markdown] tags=["results"]
 # **What the refit bought.** Across the five folds the fitted mean carry of the
-# low-carry state moves between -0.100 and -0.079 and that of the high-carry state
-# between 0.010 and 0.026, so the two states never approach each other as the window
-# rolls. The self-transition probabilities stay between 0.953 and 0.963, and the right
+# low-carry state moves between -0.101 and -0.079 and that of the high-carry state
+# between 0.010 and 0.027, so the two states never approach each other as the window
+# rolls. The self-transition probabilities stay between 0.953 and 0.964, and the right
 # panel reads each of them as the run length it implies. Parameters that move this
 # little across eight years of rolling windows say the refit is cheap insurance rather
 # than a source of variation in the feature.
@@ -1367,8 +1367,7 @@ record = write_artifact(
         )
     },
 )
-# Report the canonical repo-relative destination (stable regardless of an
-# ML4T_OUTPUT_DIR test/isolation redirect).
+# Report the repo-relative destination the next stage reads.
 print(
     f"Saved temporal features to case_studies/{STRATEGY_ID}/features/model_based.parquet, "
     f"digest {record['digest']}"
@@ -1616,7 +1615,7 @@ else:
 # **What the screen measured.** 38,244 front-month validation rows over 1285 decision
 # dates carry a label, and 7 of the 9 features admit a cross-sectional rank correlation
 # on them. The mean IC runs from -0.031 for `fft_energy_63d`, whose HAC t-statistic is
-# -2.10, to 0.016 for `fft_dominant_period` at 1.46. One feature clears the naive
+# -2.10, to 0.016 for `fft_dominant_period` at 1.47. One feature clears the naive
 # |t| > 1.96 threshold and none clears Benjamini-Hochberg at 5% across the family of
 # seven. A univariate screen at this size is a weak instrument, and every feature is
 # written to the artifact either way; `05_evaluation` is where feature evidence is
