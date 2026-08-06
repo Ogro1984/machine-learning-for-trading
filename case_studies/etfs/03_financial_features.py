@@ -423,9 +423,9 @@ def per_entity_features(df: pl.DataFrame) -> pl.DataFrame:
 #
 # A percentile and a clip are properties of the cross-section they are taken over, so both run
 # after the gate: ranking an ETF against one the strategy cannot trade moves the number written
-# for every ETF that it can. The three ranked features are carried as their percentile within
-# the date; ranking all eight return horizons would add nothing, because eight highly correlated
-# returns carry one ordering between them.
+# for every ETF that it can. Which features are carried as their percentile within the date as
+# well as their level is `config/setup.yaml`'s `ranked` list, so the same ones are ranked in
+# every stage that reads the register.
 
 
 # %%
@@ -559,8 +559,9 @@ plot_coverage_through_time(
     title="No family is ever more than about one percent thin",
     subtitle="Monthly non-null share per feature family, on an axis scaled to the data",
     alt=(
-        "Line chart of non-null share by feature family on a y-axis spanning roughly 0.986 to "
-        "one. Six of the ten families sit exactly at one throughout. The four that do not - "
+        "Line chart of non-null share by feature family on a y-axis that starts at about 0.985 "
+        "and ends just above one. Six of the ten families sit exactly at one throughout. The "
+        "four that do not - "
         "extremes and consistency, momentum, volatility, risk-adjusted momentum, all built on "
         "252-session windows - dip in three or four months before 2012 and nowhere else, the "
         "deepest to about 0.987, and no family is ever materially incomplete."
@@ -602,11 +603,11 @@ plot_feature_distributions(
     subtitle="Trailing return and risk-adjusted return, display tails clipped at 0.5%",
     alt=(
         "Six histograms in two rows. Along the top the trailing returns broaden from a narrow "
-        "right-skewed peak spanning about minus 0.22 to 0.21 at 21 sessions to a wide body "
-        "running from about minus 0.55 to 0.88 at 252. Below, the annualized risk-adjusted "
-        "returns move the other way, from roughly minus eight to eleven at 21 sessions in to "
-        "about minus two to four at 252, and stay broadly bell-shaped with a mild right tail "
-        "at every horizon."
+        "spike spanning about minus 0.22 to 0.21 at 21 sessions to a wide body running from "
+        "about minus 0.55 to 0.88 at 252, every one of them sharply peaked with long tails "
+        "either side. Below, the annualized risk-adjusted returns move the other way, from "
+        "roughly minus eight to eleven at 21 sessions in to about minus two to four at 252, "
+        "and all three are broad single-peaked bells rather than spikes."
     ),
 )
 
@@ -625,10 +626,10 @@ plot_cross_sectional_dispersion(
     subtitle="10th-90th percentile of the six-month trailing return across the eligible universe",
     alt=(
         "Shaded band of the 10th to 90th percentile of six-month trailing return by month, with "
-        "the median drawn through it. The band is about 0.2 to 0.3 wide in calm periods. It is "
-        "widest through 2008 and 2009, at about 0.65, when the median also falls to minus 0.4, "
-        "and it widens again to about 0.47 in 2020. Later moves, including 2022, stay closer to "
-        "the calm-period width."
+        "the median drawn through it. In most months the band is between about 0.15 and 0.30 "
+        "wide. It is widest through 2008 and 2009, reaching about 0.62, when the median also "
+        "falls to about minus 0.4, and it widens again to about 0.44 in 2020. The 2022 widening "
+        "is smaller, about 0.34, and more than a tenth of all months are at least that wide."
     ),
 )
 
@@ -698,7 +699,7 @@ plot_persistence(
         "sessions - the length of its own window - and the 14-day oscillator falls below 0.1. The "
         "bootstrap ribbon around each curve is only a few hundredths wide. On the right, the "
         "cross-sectional rank correlation between consecutive rebalances separates the features "
-        "sharply: about 0.95 for the three-month volatility and 0.85 for the two six-month "
+        "sharply: about 0.98 for the three-month volatility and 0.83 for the two six-month "
         "carriers, against 0.2 for the oscillator and almost nothing for the one-month return, "
         "whose window is about one rebalance long."
     ),
@@ -758,8 +759,8 @@ print(f"{len(set(clusters.values()))} redundancy clusters")
 # ### Known limitations
 #
 # - The cross-asset regime feature is one pair, SPY against TLT. It describes the equity-bond
-#   relationship and says nothing about commodities or currencies, which are a third of the
-#   universe.
+#   relationship and says nothing about the commodity and currency funds the universe also
+#   holds.
 # - The eligibility gate is annual, so an ETF that lost liquidity in June stays in the
 #   cross-section until December.
 # - The yield-curve features carry the configured one-session availability lag, but they read
