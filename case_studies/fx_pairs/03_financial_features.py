@@ -198,9 +198,9 @@ print(f"{prices['timestamp'].min()} to {prices['timestamp'].max()}")
 #
 # ### C.1 Momentum, volatility and their differences
 #
-# The trailing return, close-to-close volatility and risk-adjusted return block is shared with the
-# other panel case studies, which had computed it character for character with different
-# denominator guards between them. What stays here is specific to this universe: the skip-recent
+# The trailing return, close-to-close volatility and risk-adjusted return block is the same
+# measurement in every panel case study, so it lives in the shared helper and each notebook calls
+# it rather than restating it. What stays here is specific to this universe: the skip-recent
 # window and the differences between horizons, which say whether a trend is accelerating.
 
 
@@ -229,10 +229,10 @@ def momentum_features(df: pl.DataFrame) -> pl.DataFrame:
 #
 # Chapter 8 uses the Garman-Klass estimator here, because a spot bar carries a high and a low that
 # a close-to-close deviation throws away and the range is where most of an FX session's
-# information about dispersion sits. It is a library call rather than four lines: one name
-# computed two ways is how `vol_gk_63d` comes to mean two things across nine case studies. The two
-# ratios are the regime indicator - a short window against a longer one says whether dispersion is
-# rising or falling, which no single window can.
+# information about dispersion sits. It is a library call rather than four lines, so that the
+# name and the formula stay bound together wherever the feature is used. The two ratios are the
+# regime indicator - a short window against a longer one says whether dispersion is rising or
+# falling, which no single window can.
 
 
 # %%
@@ -317,10 +317,11 @@ def drawdown_range_and_oscillators(df: pl.DataFrame) -> pl.DataFrame:
 # %% [markdown]
 # ### C.5 The dollar factor
 #
-# Seven of the twenty pairs quote against the dollar and share a common component that is not
-# pair-specific. The proxy is a signed average of those seven returns - signed because a rise in
-# `USD_JPY` and a rise in `EUR_USD` are opposite dollar moves - and the seven are identified from
-# the symbols themselves rather than from a list typed here, so the proxy follows the universe.
+# The pairs that quote against the dollar share a common component that is not pair-specific. The
+# proxy is a signed average of their returns - signed because a rise in `USD_JPY` and a rise in
+# `EUR_USD` are opposite dollar moves - and they are identified from the symbols themselves rather
+# than from a list typed here, so the proxy follows the universe. The count below is what that
+# claim buys: change the declared universe and this set changes with it.
 #
 # It is a transparent average and not an estimated factor: no loading is fitted and nothing is
 # regressed. The average is over log returns, so accumulating it over a horizon is a sum and the
@@ -363,6 +364,12 @@ def dollar_factor(df: pl.DataFrame) -> pl.DataFrame:
             for h in WINDOWS["dollar"]
         )
     )
+
+
+dollar_legged = sorted(
+    s for s in prices["symbol"].unique().to_list() if s.startswith("USD") or s.endswith("USD")
+)
+print(f"{len(dollar_legged)} of {prices['symbol'].n_unique()} pairs carry a dollar leg")
 
 
 # %% [markdown]
@@ -651,12 +658,16 @@ plot_persistence(
 # %% [markdown]
 # ## G. Emit
 #
-# The parquet is written with a sidecar recording the digest of its values, its row count and key
-# columns, and the digest of what it was built from. The digest is over content rather than file
-# bytes, so row order and parquet metadata leave it alone and any feature value moves it. That is
-# the property the registry's own hashes lack: a feature-set *name* reaches the registry and a
-# feature-set *value* does not, so a corrected feature moves every number downstream without
-# changing anything the registry stores.
+# The parquet is written with a digest sidecar beside it: a small JSON record whose job is to make
+# two builds of this matrix distinguishable.
+#
+# It records four things. The content digest fingerprints the feature values. The row count and the
+# key columns describe the shape they came in. The `inputs` field carries the digest of the prices
+# the matrix was built from.
+#
+# The digest is taken over content rather than file bytes, so row order and parquet metadata leave
+# it alone while any change to a feature value moves it. That is what lets a downstream stage state
+# which version of this matrix its numbers came from.
 
 # %%
 FEATURES_DIR.mkdir(parents=True, exist_ok=True)
@@ -690,8 +701,9 @@ print(f"Wrote {display_path(FEATURES_DIR / 'financial.parquet')} under digest {r
 #   class. It needs the interest-rate differential between the two legs, which the OANDA spot feed
 #   does not carry, so the matrix says nothing about the return a position earns for being held.
 #   Every conclusion drawn downstream is a conclusion about spot dynamics alone.
-# - The dollar proxy is an equal-weighted signed average of seven pairs, not an estimated factor.
-#   It says nothing about the euro or yen blocs, which the crosses here load on as heavily.
+# - The dollar proxy is an equal-weighted signed average of the dollar-legged pairs, not an
+#   estimated factor. It says nothing about the euro or yen blocs, which the crosses load on as
+#   heavily.
 # - Volume on a spot feed is tick count at one venue rather than traded notional, so it is used
 #   only through the daily range and not as a participation feature.
 # - Every feature here is a rule written in advance. `04_model_based_features` adds the features
