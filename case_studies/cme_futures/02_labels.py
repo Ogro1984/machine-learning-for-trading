@@ -184,7 +184,7 @@ print(f"market_data digest: {MARKET_DATA_DIGEST}")
 # spread rather than the return definition.
 #
 # The denominator is guarded rather than clipped. A settlement can be non-positive: CL's
-# second tenor settled below zero on 2020-04-20, and dividing by a clipped floor would
+# third tenor settled below zero on 2020-04-20, and dividing by a clipped floor would
 # manufacture an enormous return instead of admitting the quantity is undefined. The
 # front contract never goes non-positive in this panel, and Section D's reconciliation is
 # what shows that rather than asserting it.
@@ -336,11 +336,13 @@ for label_name, frame in dev.items():
     print(f"{label_name}: {frame.height:,} development rows through {frame['timestamp'].max()}")
 
 # %% [markdown]
-# Both labels go on one axis with identical bins and a logarithmic count axis. The claim the
-# figure has to support is about shape rather than width - two dispersion scalars would
-# carry the width - and the shape here is that the monthly label's extra mass goes into the
-# tails rather than spreading the body evenly. The axis is symmetric and narrower than
-# either label's range, so rows outside it are counted below rather than drawn.
+# Both labels go on one axis with identical bins and a logarithmic count axis, so their
+# widths are read off one scale rather than from two dispersion scalars. What the figure
+# settles is how the horizon scales the label: the print below puts the observed width
+# ratio beside the square root of the horizon ratio, which is what independent increments
+# would imply. Both labels are far heavier-tailed than a normal at their own scale, which
+# the kurtosis in the legend carries. The axis is symmetric and narrower than either
+# label's range, so rows outside it are counted below rather than drawn.
 
 # %%
 bins = np.linspace(-0.20, 0.20, 81)
@@ -359,7 +361,7 @@ ax.set_xlabel("Forward return on the adjusted front contract")
 ax.set_ylabel("Rows per bin, log scale")
 add_message_title(
     ax,
-    "The monthly label moves mass out of the centre into both tails",
+    "The monthly label spreads its mass over a wider range of returns",
     subtitle="Identical bins, development window; rows beyond the axis are counted below",
 )
 ax.legend(loc="lower center", frameon=False)
@@ -535,9 +537,13 @@ for label_name, horizon in HORIZONS.items():
 # product-session instead mixes a cross-sectional claim with a time-series one. The
 # library call returns its series ordered by time, which the standard error depends on. The
 # minimum cross-section is half the median rather than a bare count, so it means the same
-# thing on a universe of another size. The standard error is HAC-adjusted, because the IC
-# series inherits the label's overlap and a naive statistic would treat five consecutive
-# sessions of one week's return as five pieces of evidence.
+# thing on a universe of another size, and a session thinner than that is returned with no
+# coefficient rather than with one computed from a handful of products - so the sessions
+# scored are fewer than the sessions in the window. Pricing carry needs a deferred quote as
+# well as a front one, which is why the row count below is short of the development frame.
+# The standard error is HAC-adjusted, because the IC series inherits the label's overlap
+# and a naive statistic would treat five consecutive sessions of one week's return as five
+# pieces of evidence.
 
 # %%
 second = bars.filter(pl.col("position") == 1).select(
@@ -567,10 +573,14 @@ ic = cross_sectional_ic_series(
 stats = compute_ic_hac_stats(ic, ic_col="ic", label_horizon=PRIMARY_HORIZON)
 
 print(
-    f"Baseline: front-to-next carry against {PRIMARY_LABEL}, "
-    f"{baseline.height:,} rows, minimum cross-section {min_obs} products"
+    f"Baseline: front-to-next carry against {PRIMARY_LABEL}, {baseline.height:,} of "
+    f"{dev[PRIMARY_LABEL].height:,} development rows carry a deferred quote to price it from, "
+    f"minimum cross-section {min_obs} products"
 )
-print(f"  sessions scored {ic.height:,}, mean IC {stats['mean_ic']:.4f}")
+print(
+    f"  sessions scored {stats['n_periods']:,} of {ic.height:,} in the window, "
+    f"mean IC {stats['mean_ic']:.4f}"
+)
 print(
     f"  HAC t {stats['t_stat']:.2f} on {stats['effective_lags']} Bartlett lags, "
     f"naive t {stats['naive_t_stat']:.2f}, p {stats['p_value']:.3g}"
@@ -578,8 +588,10 @@ print(
 
 # %% [markdown] tags=["results"]
 # Raw carry earns a mean information coefficient of 0.0069 against the weekly label over
-# 3,352 scored sessions on a cross-section of at least 14 products, positive as the
-# backwardation hypothesis implies. Under the naive standard error that is a t-statistic of
+# 3,338 scored sessions on a cross-section of at least 14 products, positive as the
+# backwardation hypothesis implies. Fourteen further sessions in the window are too thin to
+# score, and 96,090 of the 97,951 development rows carry the deferred quote carry needs.
+# Under the naive standard error that is a t-statistic of
 # 1.61; the Newey-West rule picks 8 lags here, above the four the horizon alone requires,
 # and the HAC statistic is 0.87 with a p-value of 0.387. The floor a feature has to clear is
 # a mean IC of 0.0069 that the data cannot separate from zero.
