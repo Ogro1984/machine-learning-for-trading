@@ -509,7 +509,10 @@ print(f"\nKalman features: {len(kalman_df):,} rows, {n_symbols} pairs x {len(fol
 #
 # Forward filtering: `kalman_local_linear` is a recursion, so the state at index `i`
 # must not move when the observations after `i` are deleted. That is what separates a
-# filter from a smoother, and it is invisible in the emitted numbers.
+# filter from a smoother, and it is invisible in the emitted numbers. The truncation runs
+# on the pre-holdout series, which is the boundary every other cell in this notebook reads
+# its data through: a check that reads sealed rows to prove a seal reports on a series no
+# other cell is allowed to see.
 
 # %% tags=[]
 for fold in folds:
@@ -525,7 +528,9 @@ for fold in folds:
 assert kalman_df["timestamp"].max() < HOLDOUT_START, "Kalman emitted a holdout-dated row"
 
 seal_prices = np.log(
-    prices.filter(pl.col("symbol") == SYMBOLS[0]).sort("timestamp")["close"].to_numpy()
+    prices.filter((pl.col("symbol") == SYMBOLS[0]) & (pl.col("timestamp") < HOLDOUT_START))
+    .sort("timestamp")["close"]
+    .to_numpy()
 )
 cut = len(seal_prices) // 2
 full_run = kalman_local_linear(seal_prices)
@@ -1206,7 +1211,10 @@ print(
 # The parquet is written with a digest sidecar, the same record `03_financial_features`
 # writes beside its own matrix. The digest is taken over feature values rather than file
 # bytes, so a rerun that changes nothing leaves it alone and a changed fit moves it. Its
-# `inputs` field names the price frame these features were filtered from.
+# `inputs` field names both frames this notebook read: the prices the models were fitted on
+# and filtered over, and the label frame section 2 cut the folds from. A label file rebuilt
+# on refreshed data moves the fold boundaries and therefore the features, so recording the
+# price digest alone would leave half the derivation unnamed.
 
 # %% tags=[]
 output_path = FEATURES_DIR / "model_based.parquet"
@@ -1217,7 +1225,10 @@ record = write_artifact(
     output_path,
     keys=["timestamp", "symbol", "fold"],
     written_by="case_studies/fx_pairs/04_model_based_features.py",
-    inputs={"load_fx_pairs:4h": value_digest(prices)},
+    inputs={
+        "load_fx_pairs:4h": value_digest(prices),
+        f"labels:{PRIMARY_LABEL}": value_digest(label_frame),
+    },
 )
 print(f"Saved: {output_path.relative_to(CASE_DIR)}")
 print(f"  Shape: {temporal_df.shape}")
