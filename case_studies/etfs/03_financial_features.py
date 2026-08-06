@@ -153,8 +153,9 @@ register_frame(FAMILIES).select(
 # Daily bars are split- and dividend-adjusted, so a trailing return spans a corporate action
 # without a jump. Eligibility is a per-year tradability gate holding the cross-section to ETFs
 # that traded at volume that year, rather than letting a fund listed in 2019 appear in a 2011
-# ranking. The Treasury series skips market holidays, which is why C.4 joins it backward in time
-# rather than on an exact date.
+# ranking. The Treasury series arrives on a dense daily calendar that carries the last published
+# value across weekends, so C.4 stamps each value with the session it becomes available on and
+# reduces it to the trading calendar before any window runs over it.
 
 # %%
 prices = (
@@ -321,23 +322,33 @@ def regime_and_state(df: pl.DataFrame) -> pl.DataFrame:
     )
     # Stamped with its availability date, not its observation date. `config/setup.yaml`
     # declares the macro policy as `alfred_initial_release_close_lagged`: a value dated t
-    # is available for a decision at the close of t+1. The offset is a calendar day rather
-    # than a shift down the Treasury series, because the two calendars differ - a shift
-    # would mean "the next day the Treasury published", so on Columbus Day, when NYSE
-    # trades and FRED does not, it would add a second session of delay.
-    curve = yield_curve.select(
-        pl.col("timestamp").dt.offset_by("1d"),
-        pl.when(pl.col("slope") > REGIME_THRESHOLD).then(1).otherwise(0).alias("regime"),
-        pl.col("slope").alias("yield_curve_slope"),
-        (
-            (pl.col("slope") - pl.col("slope").rolling_mean(252))
-            / pl.col("slope").rolling_std(252).clip(lower_bound=EPS)
-        ).alias("yield_curve_zscore"),
+    # is available for a decision at the close of t+1, which the calendar-day offset makes
+    # explicit. The series is then reduced to the trading calendar before the z-score's
+    # window runs, because the register counts every family's lookback in trading sessions
+    # and the Treasury frame carries a row for every calendar day - 252 rows of it span
+    # about 174 sessions, not 252.
+    available = yield_curve.select(pl.col("timestamp").dt.offset_by("1d"), "slope").sort(
+        "timestamp"
+    )
+    curve = (
+        df.select("timestamp")
+        .unique()
+        .sort("timestamp")
+        .join_asof(available, on="timestamp", strategy="backward")
+        .select(
+            "timestamp",
+            pl.when(pl.col("slope") > REGIME_THRESHOLD).then(1).otherwise(0).alias("regime"),
+            pl.col("slope").alias("yield_curve_slope"),
+            (
+                (pl.col("slope") - pl.col("slope").rolling_mean(252))
+                / pl.col("slope").rolling_std(252).clip(lower_bound=EPS)
+            ).alias("yield_curve_zscore"),
+        )
     )
     return (
         df.join(pair, on="timestamp", how="left")
-        .sort("timestamp")
-        .join_asof(curve, on="timestamp", strategy="backward")
+        .join(curve, on="timestamp", how="left")
+        .sort(["symbol", "timestamp"])
     )
 
 
@@ -655,7 +666,7 @@ print(f"Wrote {display_path(FEATURES_DIR / 'financial.parquet')}")
 
 # %% [markdown] tags=["results"]
 # The matrix carries **57 features** on **396,186 rows** across **99 ETFs**, from **2007-01-03**
-# to **2025-12-31**, under content digest **a1e90493a7de9d0f**. Cutting the redundancy tree
+# to **2025-12-31**, under content digest **dacbd047e121f224**. Cutting the redundancy tree
 # leaves **22 clusters**, so well over half the columns repeat an ordering another column
 # already carries.
 
