@@ -20,8 +20,8 @@
 # in it is silent where it is made and reaches every metric and every backtest after it.
 # This notebook fixes the execution convention, proves each labelled row has a complete
 # forward window inside one pair, measures how much independent information those rows
-# carry, establishes the floor a feature has to clear, and writes the label files every
-# later stage is scored against.
+# carry, establishes the floor a feature has to clear, and writes the label files the
+# evaluation and modelling stages are scored against.
 #
 # ## Learning objectives
 #
@@ -129,7 +129,8 @@ print(f"Holdout opens {HOLDOUT_START}, and seals the label endpoint")
 # one session. The two variants ask whether the same relationship pays over a week and over
 # a month. Those are questions about how fast the reversal unwinds and about how often the
 # book has to turn over, rather than second hypotheses, so Section G measures the floor
-# against the primary label, and `05_evaluation` measures decay across the three.
+# against the primary label, and `05_evaluation` compares information coefficients across
+# the three.
 
 # %% [markdown]
 # ## B. Preparation before the label
@@ -196,8 +197,8 @@ print(f"market_data digest: {MARKET_DATA_DIGEST}")
 # where $P$ is pair $i$'s New York 5pm close and $t+h$ counts $h$ **venue sessions** for that
 # pair: Chapter 7.2's close-to-close convention. It is not the convention the backtest fills
 # at - `setup.yaml` places execution at the next bar's open - and that difference is a real
-# gap, left to `15_costs`, which sweeps commission and spread rather than the return
-# definition.
+# gap, left to `15_costs`, which sweeps the total cost in basis points rather than the
+# return definition.
 #
 # `fixed_time_horizon_labels` applies that convention at every horizon. Its integer horizon
 # counts rows rather than elapsed time, which is what makes the window $h$ venue sessions
@@ -617,8 +618,9 @@ for label_name, horizon in HORIZONS.items():
 # **Known limitations.** Close-to-close is not the next-bar-open execution the backtest fills
 # at, and nothing here measures that gap. The universe is a fixed twenty-pair list rather
 # than a liquidity screen applied point in time. The baseline is one signal at one lookback
-# against one horizon, and `05_evaluation` is where the same signal is scored against all
-# three.
+# against one horizon, and `05_evaluation` is where features are scored at all three
+# horizons.
 #
-# **Next**: `03_financial_features.py` builds the momentum, carry and volatility features on
-# this same decision calendar, and `05_evaluation.py` is where they meet these labels.
+# **Next**: `03_financial_features.py` builds the momentum, mean-reversion and volatility
+# families on this same decision calendar, and `05_evaluation.py` is where they meet these
+# labels.
