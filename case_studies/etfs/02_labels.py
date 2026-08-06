@@ -302,7 +302,7 @@ for label_name in (VARIANT_LABEL, PRIMARY_LABEL):
         **fills[label_name],
     )
 ax.axvline(0, color=COLORS["neutral"], linestyle="--", linewidth=0.8)
-ax.set_xlabel("Forward return, clipped to the bin range")
+ax.set_xlabel("Forward return, truncated to the bin range")
 ax.set_ylabel("Density")
 add_message_title(
     ax,
@@ -342,11 +342,11 @@ ax.bar(annual["year"], annual["dispersion"], color=COLORS["blue"], width=0.7)
 ax.axhline(median_disp, color=COLORS["copper"], linestyle="--", linewidth=1.2, label="median year")
 ax.set_xticks(annual["year"].to_list()[::2])  # integer years, not a float axis
 ax.set_xlabel("Year")
-ax.set_ylabel(f"Mean daily cross-sectional std of {PRIMARY_LABEL}")
+ax.set_ylabel("Mean daily dispersion")
 add_message_title(
     ax,
     "Cross-sectional dispersion is far from constant",
-    subtitle="Spread across symbols within a date, averaged over the year",
+    subtitle=f"Spread of {PRIMARY_LABEL} across symbols within a date, averaged over the year",
 )
 ax.legend(loc="upper right", frameon=False)
 plt.show()
@@ -475,7 +475,10 @@ print(
     f"Baseline: {LOOKBACK}-session momentum vs {PRIMARY_LABEL}, min cross-section {min_obs}, "
     f"eligible panel {baseline.height:,} rows"
 )
-print(f"  dates {ic.height:,}, mean IC {stats['mean_ic']:.4f}")
+print(
+    f"  dates {stats['n_periods']:,} of {ic.height:,}, the rest carrying fewer than "
+    f"{min_obs} symbols; mean IC {stats['mean_ic']:.4f}"
+)
 print(
     f"  HAC t {stats['t_stat']:.2f} (Bartlett, {stats['effective_lags']} lags), "
     f"naive t {stats['naive_t_stat']:.2f}, p {stats['p_value']:.3f}"
