@@ -20,7 +20,8 @@
 # in it is silent where it is made and reaches every metric and every backtest after it.
 # This notebook fixes the execution convention, proves each labelled row has a complete
 # forward window inside one pair, measures how much independent information those rows
-# carry, establishes the floor a feature has to clear, and writes the files stage 03 reads.
+# carry, establishes the floor a feature has to clear, and writes the label files every
+# later stage is scored against.
 #
 # ## Learning objectives
 #
@@ -37,11 +38,11 @@
 #
 # Chapter 7, Section 7.2. Reads four-hour spot bars through `load_fx_pairs()`, whose
 # coverage [`01_feasibility_analysis`](01_feasibility_analysis.ipynb) establishes, and
-# `config/setup.yaml`, which declares the universe, the label set, the horizons and the
-# holdout boundary. Writes `labels/fwd_ret_1d.parquet`, `labels/fwd_ret_5d.parquet` and
-# `labels/fwd_ret_21d.parquet`, each with a `.digest.json` sidecar beside it.
-# `03_financial_features.py` reads `fwd_ret_1d.parquet`, which it names directly rather
-# than resolving `labels.primary`, so changing that key here does not move stage 03.
+# `config/setup.yaml`, which declares the universe, the label set, the buffer each horizon
+# resolves from, and the holdout boundary. Writes `labels/fwd_ret_1d.parquet`,
+# `labels/fwd_ret_5d.parquet` and `labels/fwd_ret_21d.parquet`, each with a `.digest.json`
+# sidecar beside it. [`05_evaluation`](05_evaluation.ipynb) reads all three, and the
+# modelling notebooks read the one `labels.primary` names.
 
 # %%
 """FX Pairs: Label Engineering."""
@@ -57,6 +58,7 @@ import polars as pl
 import yaml
 from ml4t.diagnostic.metrics import compute_ic_hac_stats, cross_sectional_ic_series
 from ml4t.diagnostic.splitters.calendar import TradingCalendar
+from ml4t.engineer.labeling import fixed_time_horizon_labels
 
 from case_studies.utils.artifact_digest import value_digest, write_artifact
 from case_studies.utils.label_diagnostics import effective_sample_size, panel_autocorrelation
@@ -136,12 +138,12 @@ print(f"Holdout opens {HOLDOUT_START}, and seals the label endpoint")
 # The provider delivers four-hour bars stamped in UTC; the decision cadence is defined at the
 # New York 5pm rollover, which falls at 21:00 or 22:00 UTC depending on daylight saving. The
 # bar that opens at the rollover therefore still carries the previous UTC date while already
-# belonging to the next session, so one four-hour bar in every six sits on the wrong calendar
-# day. `TradingCalendar`, on the venue calendar
+# belonging to the next session. `TradingCalendar`, on the venue calendar
 # `setup.yaml::decision.session_calendar` declares, assigns each four-hour bar to the session
 # it actually traded in, and the daily close is the last bar of that session rather than the
-# last bar before midnight UTC. Aggregating on the UTC date
-# instead puts a Sunday-evening bar and the Monday session in the same row.
+# last bar before midnight UTC. Aggregating on the UTC date instead takes most days' close
+# from a bar that has already traded in the next session, and files the bar that opens the
+# trading week as a Sunday observation of its own.
 #
 # The aggregation sorts within each session group before taking its last bar, because a
 # Polars `group_by` does not contractually preserve input order, and a daily close taken
@@ -150,8 +152,8 @@ print(f"Holdout opens {HOLDOUT_START}, and seals the label endpoint")
 # No eligibility filter runs before the shift, and that ordering matters: once rows are
 # dropped from inside a series, a shift counts survivors, the horizon stops being measured in
 # sessions, and the window silently spans whatever was removed. The universe is the fixed
-# twenty-pair list `setup.yaml` declares, which carries the selection bias
-# `01_feasibility_analysis` documents.
+# twenty-pair list `setup.yaml` declares, chosen once for the whole sample rather than
+# screened session by session, so nothing here is point in time on the entity axis.
 
 
 # %%
@@ -197,27 +199,33 @@ print(f"market_data digest: {MARKET_DATA_DIGEST}")
 # gap, left to `15_costs`, which sweeps commission and spread rather than the return
 # definition.
 #
+# `fixed_time_horizon_labels` applies that convention at every horizon. Its integer horizon
+# counts rows rather than elapsed time, which is what makes the window $h$ venue sessions
+# once the frame is one row per pair-session, and it groups on `symbol` and sorts on
+# `timestamp` before shifting, so the window cannot run off the end of one pair and into the
+# next. It names its output for the horizon it was given, and each is renamed to the label
+# `setup.yaml` declares.
+#
 # Two bookkeeping columns are numbered here, on the complete session series, because both
 # mean something only before a row is dropped: `from_end` counts back from each pair's last
 # session for Section D's boundary profile, and `session` numbers its sessions forward so
 # Section F's overlap statistics keep counting sessions once the null tail and the holdout
 # are filtered out. Neither reaches a label parquet, which selects three columns.
 
-
 # %%
-def forward_return(df: pl.DataFrame, horizon: int, name: str) -> pl.DataFrame:
-    """Close-to-close return over `horizon` venue sessions, per pair."""
-    return df.with_columns(
-        (pl.col("close").shift(-horizon).over("symbol") / pl.col("close") - 1).alias(name)
-    )
-
-
 labels_df = prices.with_columns(
     (pl.len().over("symbol") - 1 - pl.int_range(pl.len()).over("symbol")).alias("from_end"),
     pl.int_range(pl.len()).over("symbol").alias("session"),
 )
 for label_name, horizon in HORIZONS.items():
-    labels_df = forward_return(labels_df, horizon, label_name)
+    labels_df = fixed_time_horizon_labels(
+        labels_df,
+        horizon=horizon,
+        method="returns",
+        price_col="close",
+        group_col="symbol",
+        timestamp_col="timestamp",
+    ).rename({f"label_return_{horizon}p": label_name})
 labels_df = labels_df.with_columns(
     pl.col("timestamp").shift(-PRIMARY_HORIZON).over("symbol").alias("_label_end")
 )
@@ -569,8 +577,8 @@ for label_name in LABEL_NAMES:
 # the values computed above rather than written by hand.
 
 # %%
-readers = dict.fromkeys(LABEL_NAMES, "the model stages, as a variant declared in `setup.yaml`")
-readers[PRIMARY_LABEL] = "03_financial_features.py, as the label it names directly"
+readers = dict.fromkeys(LABEL_NAMES, "05_evaluation.py, as a horizon declared in `setup.yaml`")
+readers[PRIMARY_LABEL] = "05_evaluation.py, and the modelling notebooks, as `labels.primary`"
 print("\nLabel audit record")
 for label_name, horizon in HORIZONS.items():
     frame = dev[label_name]
@@ -612,5 +620,5 @@ for label_name, horizon in HORIZONS.items():
 # against one horizon, and `05_evaluation` is where the same signal is scored against all
 # three.
 #
-# **Next**: `03_financial_features.py` builds the momentum, carry and volatility features and
-# evaluates them against these labels.
+# **Next**: `03_financial_features.py` builds the momentum, carry and volatility features on
+# this same decision calendar, and `05_evaluation.py` is where they meet these labels.
