@@ -62,17 +62,21 @@ from plotly.subplots import make_subplots
 from sklearn.cluster import KMeans
 from statsforecast import StatsForecast
 from statsforecast.models import AutoARIMA
+from threadpoolctl import threadpool_limits
 
+from case_studies.utils.artifact_digest import value_digest, write_artifact
 from data import load_cme_futures
 from utils.artifact_specs import load_setup_config, resolve_label_buffer
 from utils.cv_splits import generate_cv_splits, load_evaluation_config
 from utils.paths import get_case_study_dir
+from utils.reproducibility import set_global_seeds
 from utils.style import COLORS
 
 warnings.filterwarnings("ignore")
 
 # %% tags=["parameters"]
 CASE_STUDY_ID = "cme_futures"
+SEED = 42
 MAX_PRODUCTS = 0  # 0 = all products; >0 limits ARIMA/HMM/FFT to N products
 FFT_WINDOW = 252  # FFT window (trading days)
 FFT_TARGET_PERIODS = [63, 126]  # quarterly and semi-annual, in trading days
@@ -88,6 +92,7 @@ CASE_DIR = get_case_study_dir(CASE_STUDY_ID)
 FEATURES_DIR = CASE_DIR / "features"
 LABELS_DIR = CASE_DIR / "labels"
 STRATEGY_ID = CASE_STUDY_ID
+set_global_seeds(SEED)
 
 SETUP = load_setup_config(CASE_STUDY_ID)
 PRODUCT_GROUPS = SETUP["universe"]["product_groups"]
@@ -193,8 +198,7 @@ print(f"Holdout opens {HOLDOUT_START}; last sealed decision date {LAST_SEALED_DE
 # fit is what downstream needs.
 #
 # Section 8 stops earlier than the rule again, on the outcome endpoint rather than the
-# decision date; that boundary is printed above and is too close to the rule to draw
-# apart from it here.
+# decision date; that boundary is printed above.
 
 # %%
 fig = go.Figure()
@@ -316,11 +320,8 @@ print(f"Carry data: {len(carry):,} product-dates")
 # ARIMA captures the predictable component of the carry z-score. The order is not
 # fixed here: `AutoARIMA` runs the stepwise Hyndman-Khandakar search, taking `p` and
 # `q` up to 5, choosing the differencing order `d` by a unit-root test, and ranking
-# candidates by AICc. The `max_order` cap on `p + q` is not in force, because
-# `statsforecast` applies it in `search_arima`, the branch the non-stepwise search
-# takes (`statsforecast/arima.py:868`). `season_length=1` leaves the
-# seasonal terms out of that search; the seasonality this case study cares about is
-# read by the FFT in section 4 instead.
+# candidates by AICc. `season_length=1` leaves the seasonal terms out of that search;
+# the seasonality this case study cares about is read by the FFT in section 4 instead.
 #
 # **Walk-forward discipline**: For each CV fold we run a single
 # `StatsForecast.cross_validation` (`h=1`, `step_size=1`, `refit=21`) over the
@@ -341,8 +342,8 @@ print(f"Carry data: {len(carry):,} product-dates")
 # forecasts for every (product, date) inside the test window of the CV, with
 # `refit=21` re-selecting (p,d,q) per series via AICc every 21 steps and
 # `n_jobs=-1` distributing series across CPU cores. This is the same
-# walk-forward primitive used by `09_model_based_features/10_uncertainty_features`
-# - single canonical pattern across the book. The first `burnin=252` rows of
+# walk-forward primitive used by `09_model_based_features/10_uncertainty_features`.
+# The first `burnin=252` rows of
 # each product's in-fold history form the warm-up for the initial fit and
 # receive NaN features.
 
@@ -359,10 +360,8 @@ _carry_ts_dtype = carry.schema["timestamp"]
 def _date_lit(value) -> pl.Expr:
     """Cast a Python date/timestamp to the carry frame's timestamp dtype.
 
-    The carry frame carries `pl.Date`, so the bound and the column compare on
-    the same type and the inclusive upper bound below means what it says. The
-    cast is what enforces that: a frame promoted to `pl.Datetime` would compare
-    a midnight bound against intraday stamps and silently drop the last session.
+    The carry frame carries `pl.Date`, so casting the bound to the column's own
+    dtype is what makes the inclusive upper bound below cover the last session.
     """
 
     return pl.lit(pd.Timestamp(value).date()).cast(_carry_ts_dtype)
@@ -468,10 +467,9 @@ else:
     print("No ARIMA results generated")
 
 # %% [markdown]
-# **The ARIMA seal, executed.** The paragraph above claims the walk never reaches
-# outside its own fold. A claim in prose is not a check, so the next cell asserts it
-# against the emitted frame: every row a fold contributes is dated inside that fold's
-# own `train_start`-`val_end` span, and no fold reaches the holdout.
+# **The ARIMA seal.** The next cell asserts against the emitted frame what the design
+# above intends: every row a fold contributes is dated inside that fold's own
+# `train_start`-`val_end` span, and no fold reaches the holdout.
 #
 # It then measures what the uniform walk length costs. `n_windows` is set by the
 # shortest eligible series, so a product with more in-fold history than that one loses
@@ -528,7 +526,9 @@ if len(arima_pl) > 0:
 
 
 # %% [markdown]
-# Helper: compute FFT-derived statistics for a single rolling segment.
+# The spectrum of one window. Power is taken after removing the window mean, so the
+# level of carry does not swamp the cycle, and the zero-frequency bin is dropped from
+# every summary for the same reason.
 
 
 # %%
@@ -568,7 +568,8 @@ def _fft_window_features(segment: np.ndarray, target_periods: list[int]) -> dict
 
 
 # %% [markdown]
-# Compute rolling FFT features aligned with the original signal index.
+# The window slides one session at a time and each result is written at the index the
+# window ends *before*, so a value at `t` never reads the observation at `t`.
 
 
 # %%
@@ -666,10 +667,9 @@ else:
     print("No FFT results generated")
 
 # %% [markdown]
-# **The FFT seal, executed.** FFT estimates no parameters, so the only way it could
-# look ahead is through the window itself. That is checked by recomputation rather
-# than by reading the slice bounds: delete every observation after date `t` and the
-# value at `t` has to come back unchanged.
+# **The FFT seal.** FFT estimates no parameters, so the only way it could look ahead is
+# through the window itself. Recomputation is what settles that: delete every
+# observation after date `t` and the value at `t` has to come back unchanged.
 
 # %%
 if fft_results:
@@ -710,35 +710,47 @@ if fft_results:
 
 
 # %%
-def fit_hmm_kmeans_init(X: np.ndarray, n_states: int = 2, random_state: int = 42) -> GaussianHMM:
-    """Fit HMM with k-means-seeded initialization.
+def fit_hmm_kmeans_init(X: np.ndarray, n_states: int, random_state: int) -> GaussianHMM:
+    """Fit HMM with k-means-seeded initialization, on one thread.
 
     K-means provides better starting points than random initialization,
     reducing sensitivity to EM local optima.
+
+    `random_state` fixes the draw, not the order the arithmetic happens in: k-means
+    reduces over the sample in parallel and floating-point addition is not associative,
+    so a multi-threaded fit lands on initial means that differ in their last bits and EM
+    carries that into the transition matrix. Holding both to one thread is what makes
+    two runs of this notebook produce the same feature values, which is what the digest
+    written in section 7 is a statement about.
     """
-    kmeans = KMeans(n_clusters=n_states, random_state=random_state, n_init=10)
-    kmeans.fit(X)
+    with threadpool_limits(limits=1):
+        kmeans = KMeans(n_clusters=n_states, random_state=random_state, n_init=10)
+        kmeans.fit(X)
 
-    model = GaussianHMM(
-        n_components=n_states,
-        covariance_type="full",
-        n_iter=200,
-        random_state=random_state,
-        init_params="st",  # Only init startprob and transmat
-    )
+        model = GaussianHMM(
+            n_components=n_states,
+            covariance_type="full",
+            n_iter=200,
+            random_state=random_state,
+            init_params="st",  # Only init startprob and transmat
+        )
 
-    # Set emission parameters from k-means
-    model.means_ = kmeans.cluster_centers_
-    model.covars_ = np.array(
-        [np.cov(X[kmeans.labels_ == k].T).reshape(1, 1) + np.eye(1) * 1e-6 for k in range(n_states)]
-    )
+        # Set emission parameters from k-means
+        model.means_ = kmeans.cluster_centers_
+        model.covars_ = np.array(
+            [
+                np.cov(X[kmeans.labels_ == k].T).reshape(1, 1) + np.eye(1) * 1e-6
+                for k in range(n_states)
+            ]
+        )
 
-    model.fit(X)
+        model.fit(X)
     return model
 
 
 # %% [markdown]
-# Helper: enforce stable state labeling by sorting states on mean carry.
+# EM returns the two states in whatever order it converged to, so a fold-to-fold
+# identity has to be imposed:
 
 
 # %%
@@ -757,7 +769,7 @@ def sort_states_by_carry(model: GaussianHMM) -> np.ndarray:
 
 
 # %% [markdown]
-# Helper: compute filtered probabilities via forward recursion (no look-ahead).
+# The recursion that makes the regime feature causal:
 
 
 # %%
@@ -806,11 +818,11 @@ def compute_filtered_probs(model: GaussianHMM, X: np.ndarray) -> np.ndarray:
 # `HOLD_LAST_SETTLE_SESSIONS` sessions, carried forward only and never backward. A
 # product absent for longer, or not yet trading, stays out of that session's average.
 #
-# The hold is a partial repair and the cell below measures it rather than claiming it:
-# how many absences there are, how many are the single closed session the holiday
-# argument describes, how long the longest one runs, and what share of the missing
-# product-sessions a two-session hold actually fills. What the hold does not reach
-# shows up as a smaller basket, and the per-session basket count is printed under it.
+# The hold covers part of the problem, and the cell below measures which part: how many
+# absences there are, how many are the single closed session the holiday argument
+# describes, how long the longest one runs, and what share of the missing
+# product-sessions a two-session hold fills. What the hold does not reach shows up as a
+# smaller basket, and the per-session basket count is printed under it.
 
 # %%
 HOLD_LAST_SETTLE_SESSIONS = 2
@@ -867,7 +879,7 @@ print(
 )
 
 # %% [markdown]
-# Helper: compute contiguous regime duration from most-likely state sequence.
+# How long the current state has held, counted forward from the first session:
 
 
 # %%
@@ -883,7 +895,7 @@ def _regime_duration(test_states: np.ndarray) -> np.ndarray:
 
 
 # %% [markdown]
-# Helper: fit one fold and return HMM features for train+test period.
+# One fold: fit on its training window, filter forward over training and validation.
 
 
 # %%
@@ -912,7 +924,7 @@ def _fit_hmm_fold(portfolio_df: pl.DataFrame, split: dict[str, str], fold_idx: i
     X_train = train_carry["portfolio_carry"].to_numpy().reshape(-1, 1)
     X_test = test_carry["portfolio_carry"].to_numpy().reshape(-1, 1)
     try:
-        model = fit_hmm_kmeans_init(X_train, n_states=2, random_state=42 + fold_idx)
+        model = fit_hmm_kmeans_init(X_train, n_states=2, random_state=SEED + fold_idx)
     except Exception as exc:
         print(f"Fold {fold_idx}: HMM fit failed ({exc})")
         return None, None
@@ -994,19 +1006,18 @@ else:
     print("No HMM results generated")
 
 # %% [markdown]
-# **The HMM seal, executed.** Two separate claims are made above and both are checked
-# here rather than asserted.
+# **The HMM seal.** The section makes two claims and the next cell checks both.
 #
-# The first is that each fold's parameters saw training rows only: the last date
-# behind every fitted mean and transition probability is compared against that fold's
-# own `train_end`.
+# The first is that each fold's parameters saw training rows only: the last date behind
+# every fitted mean and transition probability is compared against that fold's own
+# `train_end`.
 #
-# The second is the one that matters more, because it is invisible in the emitted
-# values. `compute_filtered_probs` is supposed to run the **forward** recursion, so
-# the probability at date `t` is a function of observations up to `t` and nothing
-# after. Refitting fold 0 and re-filtering a truncated series is what distinguishes
-# that from a smoothed posterior: under smoothing the value at `t` moves when later
-# observations are deleted, and under filtering it cannot.
+# The second matters more, because it is invisible in the emitted values.
+# `compute_filtered_probs` runs the **forward** recursion, so the probability at date
+# `t` is a function of observations up to `t` and nothing after. Refitting fold 0 and
+# re-filtering a truncated series is what distinguishes that from a smoothed posterior:
+# under smoothing the value at `t` moves when later observations are deleted, and under
+# filtering it cannot.
 
 # %%
 if hmm_fold_params:
@@ -1026,7 +1037,7 @@ if hmm_fold_params:
         & (pl.col("timestamp") <= _as_date(seal_split["train_end"]))
     )
     seal_X = seal_train["portfolio_carry"].to_numpy().reshape(-1, 1)
-    seal_model = fit_hmm_kmeans_init(seal_X, n_states=2, random_state=42 + seal_split["fold"])
+    seal_model = fit_hmm_kmeans_init(seal_X, n_states=2, random_state=SEED + seal_split["fold"])
     cut = len(seal_X) // 2
     full_probs = compute_filtered_probs(seal_model, seal_X)
     prefix_probs = compute_filtered_probs(seal_model, seal_X[:cut])
@@ -1065,9 +1076,9 @@ if hmm_fold_params:
 # The left panel is the pair of state means, in the units of the carry signal the
 # states are named for. The right panel is the same fitted self-transition
 # probabilities that `hmm_regime_duration` depends on, converted to the run length they
-# imply, $1/(1-p_{\text{stay}})$. Drawn as probabilities they sit within a hundredth of
-# one another and of the top of the axis; drawn in sessions the fold-to-fold movement
-# is the size it actually is.
+# imply, $1/(1-p_{\text{stay}})$. Drawn as probabilities they crowd the top of the axis
+# and the fold-to-fold movement is invisible; drawn in sessions it is the size it
+# actually is.
 
 # %%
 if hmm_fold_params:
@@ -1144,6 +1155,15 @@ if len(hmm_param_df) > 0:
         margin={"t": 150},
     )
     fig.show()
+
+# %% [markdown] tags=["results"]
+# **What the refit bought.** Across the five folds the fitted mean carry of the
+# low-carry state moves between -0.100 and -0.079 and that of the high-carry state
+# between 0.010 and 0.026, so the two states never approach each other as the window
+# rolls. The self-transition probabilities stay between 0.953 and 0.963, and the right
+# panel reads each of them as the run length it implies. Parameters that move this
+# little across eight years of rolling windows say the refit is cheap insurance rather
+# than a source of variation in the feature.
 
 # %% [markdown]
 # ---
@@ -1279,24 +1299,51 @@ assert sorted(FITTED_COLUMNS + FFT_COLUMNS) == sorted(temporal_cols), (
 )
 
 sealed = temporal_features.filter(pl.col("timestamp") >= HOLDOUT_START)
+sealed_counts = pl.DataFrame(
+    {
+        "feature": temporal_cols,
+        "family": ["fitted" if c in FITTED_COLUMNS else "FFT" for c in temporal_cols],
+        "sealed_non_null": [
+            sealed.select(pl.col(c).is_not_null().sum()).item() for c in temporal_cols
+        ],
+    }
+)
+for col, n_sealed in zip(sealed_counts["feature"], sealed_counts["sealed_non_null"], strict=True):
+    if col in FITTED_COLUMNS:
+        assert n_sealed == 0, f"{col} is a fitted feature with {n_sealed} values inside the seal"
+
 print(f"Panel key {key} unique across {len(temporal_features):,} rows")
 print(f"Rows dated inside the seal: {len(sealed):,} of {len(temporal_features):,}")
-print("Non-null cells on those rows, by column:")
-for col in temporal_cols:
-    n_sealed = sealed.select(pl.col(col).is_not_null().sum()).item()
-    family = "fitted" if col in FITTED_COLUMNS else "FFT"
-    print(f"  {col:<26s} {family:<7s} {n_sealed:>8,}")
-for col in FITTED_COLUMNS:
-    n_sealed = sealed.select(pl.col(col).is_not_null().sum()).item()
-    assert n_sealed == 0, f"{col} is a fitted feature with {n_sealed} values inside the seal"
+sealed_counts
+
+# %% [markdown]
+# The parquet is written with a sidecar recording the digest of its values, its row
+# count and key columns, and the digest of the prices the features were built from. Two
+# runs whose feature values differ get different digests even when the row count and the
+# column names match, which is what lets a downstream training run record *which*
+# features it read rather than only their names. The upstream digest is over the raw
+# prices, because section 2 recomputes carry from them; this stage reads no other
+# case-study artifact for a feature value.
 
 # %%
 output_path = FEATURES_DIR / "model_based.parquet"
-FEATURES_DIR.mkdir(parents=True, exist_ok=True)
-temporal_features.write_parquet(output_path)
+record = write_artifact(
+    temporal_features,
+    output_path,
+    keys=key,
+    written_by=f"case_studies/{STRATEGY_ID}/04_model_based_features.py",
+    inputs={
+        "load_cme_futures": value_digest(
+            df.select(["product", "position", "timestamp", "raw_close"])
+        )
+    },
+)
 # Report the canonical repo-relative destination (stable regardless of an
 # ML4T_OUTPUT_DIR test/isolation redirect).
-print(f"Saved temporal features to case_studies/{STRATEGY_ID}/features/model_based.parquet")
+print(
+    f"Saved temporal features to case_studies/{STRATEGY_ID}/features/model_based.parquet, "
+    f"digest {record['digest']}"
+)
 
 # %% [markdown]
 # ## 8. Incremental Evaluation
@@ -1317,9 +1364,10 @@ print(f"Saved temporal features to case_studies/{STRATEGY_ID}/features/model_bas
 
 # %%
 temporal_ic = {}
+ic_table = pl.DataFrame()
 
 # %% [markdown]
-# Helper: build the evaluation panel for temporal-feature IC testing.
+# The rows the screen is allowed to see, and nothing else:
 
 
 # %%
@@ -1357,8 +1405,6 @@ def _build_temporal_eval_frame(features_df: pl.DataFrame):
 
 
 # %% [markdown]
-# Helper: compute HAC-adjusted IC statistics for each temporal feature.
-#
 # The per-date IC series comes from `cross_sectional_ic_series`, which returns its rows
 # in date order. That is the property the next call depends on: `compute_ic_hac_stats`
 # reads row order as time order and does not sort, so a series assembled by grouping
@@ -1396,7 +1442,9 @@ def _compute_temporal_ic_stats(eval_df, feature_cols, label_col):
 
 
 # %% [markdown]
-# Helper: apply FDR correction to the per-feature HAC significance tests.
+# Every temporal feature is screened against the same label on the same rows, so they
+# form one family, and the per-feature p-values are corrected for the size of that
+# family before any of them is read as significant.
 
 
 # %%
@@ -1427,18 +1475,34 @@ if len(temporal_features) > 0:
             rejected = _apply_fdr_significance(temporal_ic)
             n_fdr_sig = sum(rejected)
             n_naive_sig = sum(1 for f in temporal_ic if abs(temporal_ic[f]["t_stat"]) > 1.96)
+            ic_table = pl.DataFrame(
+                [
+                    {
+                        "feature": feat,
+                        "mean_ic": stats["mean_ic"],
+                        "hac_se": stats["hac_se"],
+                        "hac_t": stats["t_stat"],
+                        "decision_dates": stats["n_dates"],
+                        "fdr_significant": stats["fdr_significant"],
+                    }
+                    for feat, stats in temporal_ic.items()
+                ]
+            ).sort("mean_ic", descending=True)
             print(f"\nTemporal features tested: {len(temporal_ic)} of {len(temporal_cols)}")
             print(f"Naive significant (|t|>1.96): {n_naive_sig}")
             print(f"FDR significant (alpha=0.05): {n_fdr_sig}")
-            for feat in sorted(temporal_ic, key=lambda x: -abs(temporal_ic[x]["mean_ic"])):
-                sig = "**" if temporal_ic[feat]["fdr_significant"] else " "
-                print(
-                    f"  {sig} {feat:<30s} IC={temporal_ic[feat]['mean_ic']:+.5f}  "
-                    f"HAC t={temporal_ic[feat]['t_stat']:+.2f}  "
-                    f"dates={temporal_ic[feat]['n_dates']:,}"
-                )
 else:
     print("[TEST] Skipping incremental evaluation")
+
+# %% [markdown]
+# Each row is one feature's mean cross-sectional IC over the validation decision dates,
+# its HAC standard error and t-statistic at the label horizon, the number of decision
+# dates the estimate rests on, and whether it clears the Benjamini-Hochberg screen
+# taken over the whole family. The chart below draws the first column with the second as an
+# interval.
+
+# %%
+ic_table
 
 # %% [markdown]
 # ### What the Screen Found
@@ -1465,6 +1529,7 @@ if temporal_ic:
     ic_rows = sorted(temporal_ic.items(), key=lambda item: item[1]["mean_ic"])
     names = [name for name, _ in ic_rows]
     values = [stats["mean_ic"] for _, stats in ic_rows]
+    errors = [1.96 * stats["hac_se"] for _, stats in ic_rows]
     retained = [bool(stats["fdr_significant"]) for _, stats in ic_rows]
     # Filled where retained, hollow where not: the palette's dark end is four navies
     # that do not separate as bars, so the distinction is carried by lightness.
@@ -1482,6 +1547,13 @@ if temporal_ic:
             y=names,
             orientation="h",
             marker={"color": fill, "line": {"color": edge, "width": 1.2}},
+            error_x={
+                "type": "data",
+                "array": errors,
+                "color": COLORS["neutral"],
+                "thickness": 1.2,
+                "width": 4,
+            },
             showlegend=False,
         )
     )
@@ -1494,7 +1566,8 @@ if temporal_ic:
         )
         + (
             "<br><sup>Mean cross-sectional Spearman IC on front-month validation rows, "
-            "before the supervised seal.<br>"
+            "before the supervised seal. Whiskers are HAC intervals at the label "
+            "horizon.<br>"
             + (
                 "No bar is filled, because nothing clears the FDR screen.</sup>"
                 if n_fdr_sig == 0
@@ -1510,13 +1583,23 @@ if temporal_ic:
 else:
     print("Validation IC chart omitted: no feature produced enough per-date observations.")
 
+# %% [markdown] tags=["results"]
+# **What the screen measured.** 38,244 front-month validation rows over 1285 decision
+# dates carry a label, and 7 of the 9 features admit a cross-sectional rank correlation
+# on them. The mean IC runs from -0.031 for `fft_energy_63d`, whose HAC t-statistic is
+# -2.10, to 0.016 for `fft_dominant_period` at 1.46. One feature clears the naive
+# |t| > 1.96 threshold and none clears Benjamini-Hochberg at 5% across the family of
+# seven. A univariate screen at this size is a weak instrument, and every feature is
+# written to the artifact either way; `05_evaluation` is where feature evidence is
+# combined with everything else the case study has.
+
 # %% [markdown]
 # ## 9. What the HMM Inferred, on Validation Sessions
 #
 # The regime feature is only useful downstream if the state it decodes holds long
-# enough to condition anything. So the cell below measures the run lengths per fold
-# rather than describing them: the shortest run, the median run, the longest, and the
-# share of validation sessions that sit inside a run of a month or more.
+# enough to condition anything. The cell below reports the run lengths per fold: the
+# shortest run, the median run, the longest, and the share of validation sessions that
+# sit inside a run of a month or more.
 #
 # The shortest and the longest are both reported because the mean is not a summary of
 # this distribution. A fold whose sessions are almost all inside two or three long
@@ -1630,22 +1713,6 @@ if len(hmm_pl) > 0:
     fig.update_xaxes(title_text="Date", row=2, col=1)
     fig.show()
 
-# %%
-print("\n" + "=" * 60)
-print("TEMPORAL FEATURES SUMMARY")
-print("=" * 60)
-print(f"Total features: {len(temporal_cols)}")
-print("  ARIMA: arima_carry_forecast, arima_carry_residual")
-print(
-    "  FFT: fft_spectral_energy, fft_dominant_period, fft_spectral_entropy, "
-    "fft_energy_63d, fft_energy_126d"
-)
-print("  HMM: hmm_carry_regime_prob, hmm_regime_duration")
-print(f"Rows: {len(temporal_features):,}")
-print(f"Products: {temporal_features['product'].n_unique()}")
-print(f"Folds: {temporal_features['fold'].n_unique()}")
-print("=" * 60)
-
 # %% [markdown]
 # ## Key Takeaways
 #
@@ -1661,9 +1728,9 @@ print("=" * 60)
 # 3. **HMM regime detection** decodes a two-state carry regime from one
 #    portfolio-level observation per session. The basket behind that observation is
 #    only partly stable: a product that misses a settlement keeps its last one for
-#    two sessions, which covers four fifths of the absences, and a longer absence
-#    still drops it. Section 5 prints both the run lengths and the resulting basket
-#    sizes. Filtered (not smoothed) probabilities prevent look-ahead bias.
+#    `HOLD_LAST_SETTLE_SESSIONS` sessions, and a longer absence drops it from that
+#    session's average. Section 5 measures how much of the gap the hold covers and
+#    prints the resulting basket sizes. Filtered (not smoothed) probabilities prevent look-ahead bias.
 # 4. All temporal models are fitted **per fold**: parameters estimated on
 #    training data only, features extracted for both train+test periods.
 #    The `fold` column enables downstream per-fold join.
