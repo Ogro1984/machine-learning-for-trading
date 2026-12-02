@@ -1,0 +1,31 @@
+services:
+  app:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://recibos:recibos@db:5432/recibos
+      CARPETA_ARCHIVOS: /datos/archivos
+    volumes:
+      - archivos:/datos
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: recibos
+      POSTGRES_PASSWORD: recibos
+      POSTGRES_DB: recibos
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U recibos"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  archivos:
+  postgres:
