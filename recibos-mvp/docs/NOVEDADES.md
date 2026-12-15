@@ -2,6 +2,22 @@
 
 Hallazgos que cambian algo del plan o del MVP. Lo más reciente arriba. "Leído" = se abrió el artículo; "resumen" = solo el texto del newsletter.
 
+## Revisión histórica del 15-dic-2026 (≈ 870 newsletters del 11-feb al 12-nov-2026)
+
+Escaneo de titulares y resúmenes, con lectura completa de ~30 newsletters y ~5 artículos. **Ninguna idea de negocio nueva cumple los criterios.** Lo que afecta a la app de recibos:
+
+| Hallazgo | Dato | Qué cambiar |
+| --- | --- | --- |
+| [Bank Statement Converter: "business is dying"](https://bankstatementconverter.com/blog/posts/2026-08-28-business-is-dying/) (leído; SaaS de un solo fundador) | Altas nuevas de 191 (enero) a 45 (agosto de 2026); MRR −12 %; las cancelaciones no cambiaron. Sospecha: la gente convierte con chatbots gratis | **No posicionarse como "foto → datos".** El valor es el IVA español, el paquete para la gestoría y el hábito de WhatsApp |
+| [La UE ordena a Meta abrir WhatsApp a chatbots de IA](https://www.engadget.com/2191213/eu-orders-meta-to-stop-blocking-rival-ai-chatbots-on-whatsapp) (leído; 10-jun-2026) | Meta prohibió en oct-2025 los chatbots de IA de terceros en la API de WhatsApp Business y en mar-2026 los permitió pagando; la Comisión dictó una medida cautelar para abrirlo gratis; Meta recurre. No queda claro si afectaba a bots de una sola tarea | **Verificar antes de lanzar** la política vigente de WhatsApp Business para un bot que recibe recibos. Email como canal de respaldo |
+| [Botkeeper cierra](https://www.cpapracticeadvisor.com/2026/02/09/botkeeper-is-closing-its-doors/) (resumen) | 11 años y ~90 M$ levantados; su IA codificaba > 80 % de transacciones, pero dependía de despachos contables que se consolidaron | Que pague el autónomo; la gestoría recibe gratis. No depender de vender a gestorías |
+| [Claude for Small Business](https://www.anthropic.com/news/claude-for-small-business) (leído; may-2026) | Conecta Claude con QuickBooks, PayPal, HubSpot, Google y Microsoft; 15 flujos (cierre de mes, impuestos). Sin recibos ni IVA español | Competidor horizontal a vigilar; la diferencia sigue siendo España y la gestoría |
+| Neobancos y redes de pago entran en contabilidad (resumen) | Ramp Accounting Agent, Mastercard "virtual CFO", Airwallex T:0, Mercury Books, Venmo escanea recibos | El OCR es commodity. Vigilar Qonto, Revolut Business, BBVA y Holded. Defensa: normativa, histórico del cliente y canal |
+| [Cohere Parse](https://cohere.com/blog/parse) (leído; benchmark propio) | 1,50 $ por 1.000 páginas; autoalojable | El coste de lectura es casi nulo: el margen no depende de él |
+| Canales de agentes (resumen) | [Agent Plugins 1.0](https://vercel.com/blog/introducing-agent-plugins), conectores de Muse, Sponsored Agents de ChatGPT, [Stripe Directory](https://docs.stripe.com/directory) | Más adelante: publicar la app como MCP/plugin. Canal, no negocio |
+| [Free trials don't make sense anymore](https://www.revenuecat.com/blog/growth/free-trials-dont-make-sense-anymore/) (RevenueCat, resumen) | Recomiendan pruebas cortas o de pago | Valorar el plan gratis de 10 recibos frente a una prueba corta; Flo consigue el 40 % de suscripciones pasados 6 meses con un plan gratis generoso |
+| [You might be a consulting company with good tools](https://ben3d.ca/blog/consulting-company-with-good-tools) (resumen) | Si solo usa la app la gestoría, el negocio deriva a servicios | Mantener al autónomo como usuario y pagador |
+
 ## Revisión del 15-dic-2026 (16 newsletters del 10 al 14 de diciembre)
 
 | Hallazgo | Dato | Qué cambiar |
