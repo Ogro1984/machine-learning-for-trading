@@ -2,6 +2,25 @@
 
 Hallazgos que cambian algo del plan o del MVP. Lo más reciente arriba. "Leído" = se abrió el artículo; "resumen" = solo el texto del newsletter.
 
+## Lectura completa del 15-dic-2026 (≈ 880 newsletters del 11-feb al 12-nov, leídos enteros y borrados)
+
+Cada newsletter se leyó entero, semana a semana. **Ninguna idea de negocio nueva cumple los criterios** (todo cae en trading/cripto, enterprise con ventas, infraestructura de grandes o ideas ya descartadas). Lo nuevo que sirve a la app de recibos:
+
+| Tema | Dato | Qué hacer |
+| --- | --- | --- |
+| Leer recibos ya es gratis | Apple Wallet, Splitwise Itemize, Venmo y Google Wallet leen recibos sin coste; Bank Statement Converter pierde altas por los chatbots | Vender el flujo (IVA, gestoría, WhatsApp, recordatorios, histórico), nunca "foto → datos" |
+| Modelos de decisión baratos | [Clef](https://blog.cloudflare.com/clef-decision-models/) (Apache 2.0), OpenAI/Gemini Decisions (~0,10 $/M entrada), Microsoft Decision 1: decisiones tipadas con probabilidad calibrada | Clasificar categoría y "IVA deducible" con confianza; los dudosos a la cola de revisión |
+| Extracción con confianza | MotherDuck: 90,2 % de acierto que sube a 97,7 % aceptando solo el 81 % de alta confianza; Mistral OCR 4 y Nutrient dan confianza por campo | Umbral de confianza por campo y revisión solo de lo dudoso |
+| Notas de voz por WhatsApp | MAI-Transcribe-2 (~0,10 $/hora), [Voxtral 3](https://mistral.ai/news/voxtral-3/) con API en la UE, Nemotron Transcribe (abierto) | Aceptar "taxi 23 €" por audio |
+| Retención | RevenueCat: la baja por poco uso (37 %) supera a la de precio (35 %); en productos que apenas se abren, lo que predice la baja es que dejen de llegar datos | Activación = primer recibo y primer paquete trimestral; alerta si un cliente deja de enviar |
+| Pruebas y planes | Pruebas de 7 días convierten un 10 % más que de 3; los planes semanales concentran mucho ingreso en apps | Prueba de 7 días; valorar plan anual y semanal con datos |
+| Cobros | Merchants of record pequeños (Whop, Dodo) retienen fondos 180+ días | Stripe directo |
+| Seguridad de la cadena de suministro | LiteLLM 1.107.0 en PyPI estuvo comprometido ~2 h el 21-oct-2026 | Fijar versiones con hashes y rotar secretos si hubo exposición |
+| Consentimiento | Multa de 1,8 M€ a Elkjop por condicionar el servicio al consentimiento de marketing | El opt-in de recordatorios de WhatsApp debe ser separado y opcional |
+| Fraude | La IA ya genera nóminas, extractos y facturas falsas | Detectar duplicados y metadatos raros en recibos subidos |
+| Canales futuros | Conectores de Meta Muse (revisión y posible destacado), apps en ChatGPT, plugins de Claude, Stripe Directory | Publicar la app como conector/MCP cuando el MVP funcione |
+| Competencia a vigilar | Claude Personal Finance / Claude for Small Business, Xero y Intuit con agentes, Airwallex T:0, Mercury Books, Meta Muse for Small Business | Ninguno cubre IVA español ni gestoría hoy |
+
 ## Revisión histórica del 15-dic-2026 (≈ 870 newsletters del 11-feb al 12-nov-2026)
 
 Escaneo de titulares y resúmenes, con lectura completa de ~30 newsletters y ~5 artículos. **Ninguna idea de negocio nueva cumple los criterios.** Lo que afecta a la app de recibos:
